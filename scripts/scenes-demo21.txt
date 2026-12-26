@@ -1,0 +1,10 @@
+fix-1-first|T|75300|first|jump
+fix-1-follow|T|75300|follow|jump
+fix-2-first|CT|75420|first|jump
+fix-2-follow|CT|75420|follow|jump
+fix-3-first|T|30000|first|jump
+fix-3-follow|T|30000|follow|jump
+fix-4-first|CT|52000|first|jump
+fix-4-follow|CT|52000|follow|jump
+fix-5-first|T|96000|first|jump
+fix-5-follow|T|96000|follow|jump

@@ -1,0 +1,26 @@
+[package]
+name = "demosight-assets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+demosight-domain = { path = "../demosight-domain" }
+demosight-platform = { path = "../demosight-platform" }
+source-vpk = "0.7.0"
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+heatel = { path = "../../vendor/heatel", default-features = false }
+zstd = "0.13.6"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "wav", "pcm"] }
+pbdems2 = { version = "=0.4.4", features = ["mmap"] }
+awpy-proto = "=0.2.11288028"
+prost = "0.14.6"
+memmap2 = "0.9.12"
+steam-audio-codec = { version = "0.1.1", default-features = false }
+opus-pure = "=0.2.6"
+
+[lints]
+workspace = true

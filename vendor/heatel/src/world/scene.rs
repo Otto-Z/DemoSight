@@ -1,0 +1,1038 @@
+//! The whole world as Source2Viewer 20 exported it (`ExportToFile(VWorld)`): every node of the
+//! world nodes' scene objects, their aggregates' fragments and the entities' models, in its
+//! order; meshes with identical model, skin and tint share geometry when neither placement
+//! overrides a draw. Materials are made once per path and tint; images once per texture. Vertex data is not kept: the meshes record
+//! where it comes from and its bounds.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+
+use super::ahead::in_order;
+use super::entities::EntityLump;
+use super::export::SkippedModel;
+use super::place::{self, Affine, IDENTITY};
+use crate::budget::Budget;
+use crate::error::{Error, Result, malformed};
+use crate::export::read_from;
+use crate::kv3::Value;
+use crate::material::{GltfMaterial, Images, Material, convert, linear_tint};
+use crate::model::Model;
+use crate::resource::Resource;
+use crate::source::Source;
+use crate::vertices::Vertices;
+use crate::vpk::Vpk;
+
+/// The lift along an overlay's normals keeps it from fighting the terrain for depth.
+/// Positions in the mesh are already in metres.
+pub(super) const OVERLAY_LIFT: f32 = 0.01;
+/// Most nodes, meshes and materials a world may have.
+const MAX_ITEMS: usize = 1 << 20;
+/// Most bytes the scene's names and materials may take; Dota's map takes ~2 MB.
+const MAX_SCENE_BYTES: usize = 256 << 20;
+
+/// Smallest and largest corner.
+pub(super) type Bounds = [[f32; 3]; 2];
+
+pub(super) struct Scene {
+    /// Model paths (`.vmdl`, without `_c`).
+    pub models: Vec<String>,
+    pub meshes: Vec<SceneMesh>,
+    pub nodes: Vec<SceneNode>,
+    pub materials: Vec<SceneMaterial>,
+    pub images: Images,
+    pub skipped_models: Vec<SkippedModel>,
+}
+
+pub(super) struct SceneNode {
+    pub name: String,
+    pub mesh: usize,
+    /// glTF node matrix, column major.
+    pub matrix: [f32; 16],
+}
+
+pub(super) struct SceneMesh {
+    pub name: String,
+    pub model: usize,
+    /// Index into the model's meshes.
+    pub mesh: usize,
+    /// The vertex accessors its whole-buffer primitives share: one set per mesh made, one per
+    /// aggregate for all its fragments.
+    pub set: usize,
+    pub primitives: Vec<ScenePrimitive>,
+    /// Over its primitives' whole vertex buffers (as the exported accessors' bounds).
+    pub bounds: Option<Bounds>,
+}
+
+pub(super) struct ScenePrimitive {
+    /// Index into the model mesh's draw calls.
+    pub draw_call: usize,
+    pub material: Option<usize>,
+    /// Lifted off what it lies on by [`OVERLAY_LIFT`].
+    pub overlay: bool,
+}
+
+pub(super) struct SceneMaterial {
+    pub gltf: GltfMaterial,
+    pub shader: String,
+    /// The textures it names (`.vtex`, without `_c`).
+    pub textures: Vec<String>,
+}
+
+/// A mesh to make: draw calls of a model's mesh, tinted, maybe with a skin's material.
+struct MeshSpec<'a> {
+    model: usize,
+    mesh: usize,
+    name: String,
+    set: usize,
+    draw_calls: Range<usize>,
+    tint: [f32; 4],
+    skin: Option<usize>,
+    overrides: Option<&'a PlacementOverrides<'a>>,
+}
+
+#[derive(Default)]
+struct PlacementOverrides<'a> {
+    whole: Option<&'a str>,
+    meshes: HashMap<usize, HashMap<usize, &'a str>>,
+}
+
+impl<'a> PlacementOverrides<'a> {
+    fn affects(&self, mesh: usize) -> bool {
+        self.whole.is_some() || self.meshes.contains_key(&mesh)
+    }
+
+    fn material(&self, mesh: usize, draw: usize) -> Option<&'a str> {
+        self.whole
+            .or_else(|| self.meshes.get(&mesh)?.get(&draw).copied())
+    }
+}
+
+/// A model's meshes, kept without vertex data.
+struct ModelInfo {
+    meshes: Vec<MeshInfo>,
+    groups: Vec<(String, Vec<String>)>,
+}
+
+impl ModelInfo {
+    /// A skin replaces each default material with the material in the same slot.
+    fn material(&self, original: &str, skin: Option<usize>) -> String {
+        let replacement = skin.and_then(|skin| {
+            let slot = self
+                .groups
+                .first()?
+                .1
+                .iter()
+                .position(|path| path == original)?;
+            self.groups.get(skin)?.1.get(slot)
+        });
+        replacement.map_or_else(|| original.to_owned(), Clone::clone)
+    }
+}
+
+struct MeshInfo {
+    name: String,
+    draw_calls: Vec<DrawCall>,
+    /// Per vertex buffer, its bounds as it is and lifted as an overlay.
+    buffers: Vec<[Option<Bounds>; 2]>,
+}
+
+struct DrawCall {
+    vertices: usize,
+    material: String,
+    tint: Option<[f32; 4]>,
+}
+
+#[derive(Clone)]
+enum WorldMaterial {
+    Visible(Rc<Material>),
+    Tool,
+    Missing,
+}
+
+/// A material path and a tint's bits.
+type MaterialKey = (String, [u32; 4]);
+
+/// Reads the world and what it places.
+pub(super) struct Builder<'a, S: Source + ?Sized> {
+    src: &'a S,
+    packages: &'a [&'a Vpk],
+    texture_uri: &'a dyn Fn(&str) -> String,
+    scene: Scene,
+    infos: Vec<ModelInfo>,
+    /// Models read ahead and not placed yet.
+    decoded: HashMap<String, Result<ModelInfo>>,
+    model_index: HashMap<String, Option<usize>>,
+    mesh_index: HashMap<(String, [u32; 4]), Option<usize>>,
+    material_index: HashMap<MaterialKey, usize>,
+    /// Materials read so far by path, each read once whatever tints it is drawn with.
+    material_files: HashMap<String, WorldMaterial>,
+    sets: usize,
+    /// What the names and materials take.
+    budget: Budget,
+}
+
+impl<'a, S: Source + ?Sized> Builder<'a, S> {
+    pub(super) fn new(
+        src: &'a S,
+        packages: &'a [&'a Vpk],
+        texture_uri: &'a dyn Fn(&str) -> String,
+    ) -> Self {
+        Self {
+            src,
+            packages,
+            texture_uri,
+            scene: Scene {
+                models: Vec::new(),
+                meshes: Vec::new(),
+                nodes: Vec::new(),
+                materials: Vec::new(),
+                images: Images::default(),
+                skipped_models: Vec::new(),
+            },
+            infos: Vec::new(),
+            decoded: HashMap::new(),
+            model_index: HashMap::new(),
+            mesh_index: HashMap::new(),
+            material_index: HashMap::new(),
+            material_files: HashMap::new(),
+            sets: 0,
+            budget: Budget::with_limit("world", MAX_SCENE_BYTES),
+        }
+    }
+
+    /// The scene of the world at `path` (`maps/.../world.vwrld_c`).
+    pub(super) fn build(mut self, path: &str) -> Result<Scene> {
+        let world = self
+            .data(path)?
+            .ok_or_else(|| Error::NotFound(path.to_owned()))?;
+        // A node or lump listed again would place the same things again: each is read once.
+        let mut read = HashSet::new();
+        let (mut nodes, mut lumps) = (Vec::new(), Vec::new());
+        for node in array(world.get("m_worldNodes")) {
+            let Some(prefix) = node.get("m_worldNodePrefix").and_then(Value::as_str) else {
+                continue;
+            };
+            let file = format!("{prefix}.vwnod_c");
+            if read.insert(file.clone())
+                && let Some(node) = self.data(&file)?
+            {
+                nodes.push(node);
+            }
+        }
+        for lump in array(world.get("m_entityLumps")) {
+            let Some(lump) = lump.as_str() else {
+                continue;
+            };
+            let file = compiled(lump);
+            if read.insert(file.clone())
+                && let Some(lump) = self.data(&file)?
+            {
+                lumps.push(EntityLump::from_data(&lump)?);
+            }
+        }
+        self.read_ahead(&nodes, &lumps);
+        for node in &nodes {
+            self.world_node(node)?;
+        }
+        for lump in &lumps {
+            self.entities(lump)?;
+        }
+        Ok(self.scene)
+    }
+
+    /// Reads the models that `nodes` and `lumps` place: most of the time a world takes.
+    fn read_ahead(&mut self, nodes: &[Value], lumps: &[EntityLump]) {
+        let objects = nodes.iter().flat_map(|node| {
+            let regular = array(node.get("m_sceneObjects"));
+            regular
+                .iter()
+                .chain(array(node.get("m_aggregateSceneObjects")))
+        });
+        let mut seen = HashSet::new();
+        let models: Vec<&str> = objects
+            .filter_map(renderable)
+            .chain(lumps.iter().flat_map(|l| &l.entities).filter_map(placed))
+            .filter(|path| seen.insert(*path))
+            .collect();
+        let packages = self.packages;
+        let read = |src: &dyn Source, path: &&str| read_info(src, packages, path);
+        in_order(self.src, &models, read, |next| {
+            for path in &models {
+                if let Some(info) = next() {
+                    self.decoded.insert((*path).to_owned(), info);
+                }
+            }
+        });
+    }
+
+    /// The decoded `DATA` of file `path`; `None` when no package has it.
+    fn data(&self, path: &str) -> Result<Option<Value>> {
+        let bytes = match read_from(self.src, self.packages, path) {
+            Ok(bytes) => bytes,
+            Err(Error::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let resource = Resource::parse(&bytes)?;
+        let data = resource
+            .data()
+            .ok_or_else(|| malformed("world", format!("{path} has no DATA")))??;
+        Ok(Some(data))
+    }
+
+    fn world_node(&mut self, node: &Value) -> Result<()> {
+        self.budget
+            .slots::<(usize, usize, &str)>(array(node.get("m_materialOverrides")).len())?;
+        let overrides = world_material_overrides(node)?;
+        for (object_index, object) in array(node.get("m_sceneObjects")).iter().enumerate() {
+            let Some(model) = renderable(object) else {
+                continue;
+            };
+            let Some(model) = self.model(model)? else {
+                continue;
+            };
+            let affine = place::affine(object.get("m_vTransform")).unwrap_or(IDENTITY);
+            let mut tint = vector4(object.get("m_vTintColor"));
+            if tint == [0.0; 4] {
+                tint = [1.0; 4];
+            }
+            self.place_model(
+                model,
+                &affine,
+                linear_tint(tint),
+                object.get("m_skin").and_then(Value::as_str),
+                overrides.get(&object_index),
+            )?;
+        }
+        for object in array(node.get("m_aggregateSceneObjects")) {
+            let Some(model) = renderable(object) else {
+                continue;
+            };
+            let Some(model) = self.model(model)? else {
+                continue;
+            };
+            let fragments = array(object.get("m_aggregateMeshes"));
+            if fragments
+                .first()
+                .is_some_and(|f| f.get("m_nDrawCallIndex").is_none())
+            {
+                self.place_model(model, &IDENTITY, [1.0; 4], None, None)?;
+            } else {
+                self.fragments(model, object, fragments)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// An aggregate's fragments: each one draw call of the model's one mesh, a mesh of its own.
+    fn fragments(&mut self, model: usize, object: &Value, fragments: &[Value]) -> Result<()> {
+        if self.infos[model].meshes.len() != 1 {
+            return Err(malformed(
+                "world",
+                format!(
+                    "{}: an aggregate of other than one mesh",
+                    self.scene.models[model]
+                ),
+            ));
+        }
+        let name = stem(&self.scene.models[model]).to_owned();
+        let transforms = array(object.get("m_fragmentTransforms"));
+        let (mut next_transform, set) = (0, self.new_set());
+        for (id, fragment) in fragments.iter().enumerate() {
+            let mut affine = IDENTITY;
+            if fragment.get("m_bHasTransform").and_then(Value::as_bool) == Some(true) {
+                affine = place::affine(transforms.get(next_transform)).ok_or_else(|| {
+                    malformed(
+                        "world",
+                        format!("{name}: fragment transform {next_transform}"),
+                    )
+                })?;
+                next_transform += 1;
+                if place::is_flat(&affine) {
+                    continue;
+                }
+            }
+            let tint = match fragment.get("m_vTintColor") {
+                Some(t) => {
+                    let [r, g, b, _] = vector4(Some(t));
+                    linear_tint([r / 255.0, g / 255.0, b / 255.0, 1.0])
+                }
+                None => [1.0; 4],
+            };
+            let draw_call = fragment
+                .get("m_nDrawCallIndex")
+                .and_then(Value::as_u64)
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| i < self.infos[model].meshes[0].draw_calls.len())
+                .ok_or_else(|| malformed("world", format!("{name}: fragment draw call")))?;
+            let mesh = self.make_mesh(MeshSpec {
+                model,
+                mesh: 0,
+                name: format!("{name}_fragment{}", id + 1),
+                set,
+                draw_calls: draw_call..draw_call + 1,
+                tint,
+                skin: None,
+                overrides: None,
+            })?;
+            if let Some(mesh) = mesh {
+                self.push_node(name.clone(), mesh, &affine)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The entities' models (the lump's own entities: the world layers it includes are
+    /// switched on by the game, and the export left them out).
+    fn entities(&mut self, lump: &EntityLump) -> Result<()> {
+        for values in &lump.entities {
+            let Some(model) = placed(values) else {
+                continue;
+            };
+            let Some(model) = self.model(model)? else {
+                continue;
+            };
+            let skin = values
+                .get("skin")
+                .and_then(Value::as_str)
+                .filter(|s| !matches!(*s, "0" | "default"));
+            let affine = place::entity_affine(values);
+            self.place_model(model, &affine, place::entity_tint(values), skin, None)?;
+        }
+        Ok(())
+    }
+
+    /// The model at `path` (without `_c`), read once; `None` when no package has it.
+    fn model(&mut self, path: &str) -> Result<Option<usize>> {
+        if let Some(&known) = self.model_index.get(path) {
+            return Ok(known);
+        }
+        self.budget.bytes(path.len())?;
+        let decoded = self
+            .decoded
+            .remove(path)
+            .unwrap_or_else(|| read_info(self.src, self.packages, path));
+        let index = match decoded {
+            Ok(info) => {
+                self.infos.push(info);
+                self.scene.models.push(path.to_owned());
+                Some(self.infos.len() - 1)
+            }
+            Err(Error::NotFound(_)) => None,
+            Err(error) => {
+                let reason = error.to_string();
+                self.budget.slots::<SkippedModel>(1)?;
+                self.budget.bytes(path.len() + reason.len())?;
+                self.scene.skipped_models.push(SkippedModel {
+                    path: path.to_owned(),
+                    reason,
+                });
+                None
+            }
+        };
+        self.model_index.insert(path.to_owned(), index);
+        Ok(index)
+    }
+
+    /// A node per mesh of `model` (`<stem>.<mesh>`, with `.<skin>` when skinned), placed by
+    /// `affine`; placements with the same model, skin and tint share a mesh.
+    fn place_model(
+        &mut self,
+        model: usize,
+        affine: &Affine,
+        tint: [f32; 4],
+        skin: Option<&str>,
+        overrides: Option<&PlacementOverrides<'_>>,
+    ) -> Result<()> {
+        let groups = &self.infos[model].groups;
+        let skin = skin
+            .and_then(|skin| groups.iter().position(|(name, _)| name == skin))
+            .filter(|&index| index != 0);
+        let stem = stem(&self.scene.models[model]).to_owned();
+        self.budget.bytes(self.infos[model].meshes.len())?;
+        for m in 0..self.infos[model].meshes.len() {
+            let info = &self.infos[model].meshes[m];
+            if info.draw_calls.is_empty() {
+                continue;
+            }
+            let mut name = format!("{stem}.{}", info.name);
+            if let Some(skin) = skin {
+                name = format!("{name}.{}", self.infos[model].groups[skin].0);
+            }
+            let key = (name.clone(), tint.map(f32::to_bits));
+            let shared = overrides.is_none_or(|overrides| !overrides.affects(m));
+            let mesh = match shared.then(|| self.mesh_index.get(&key)).flatten() {
+                Some(&mesh) => mesh,
+                None => {
+                    let draw_calls = 0..info.draw_calls.len();
+                    let set = self.new_set();
+                    let mesh = self.make_mesh(MeshSpec {
+                        model,
+                        mesh: m,
+                        name: name.clone(),
+                        set,
+                        draw_calls,
+                        tint,
+                        skin,
+                        overrides,
+                    })?;
+                    if shared {
+                        self.mesh_index.insert(key, mesh);
+                    }
+                    mesh
+                }
+            };
+            if let Some(mesh) = mesh {
+                self.push_node(name, mesh, affine)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn make_mesh(&mut self, spec: MeshSpec<'_>) -> Result<Option<usize>> {
+        let MeshSpec {
+            model,
+            mesh,
+            name,
+            set,
+            draw_calls,
+            tint,
+            skin,
+            overrides,
+        } = spec;
+        // Charge even filtered draws. Unique placements can revisit the same source mesh.
+        self.budget.slots::<ScenePrimitive>(draw_calls.len())?;
+        let mut primitives = Vec::with_capacity(draw_calls.len());
+        let mut bounds: Option<Bounds> = None;
+        for d in draw_calls {
+            let call = &self.infos[model].meshes[mesh].draw_calls[d];
+            let path = overrides
+                .and_then(|overrides| overrides.material(mesh, d))
+                .map_or_else(
+                    || self.infos[model].material(&call.material, skin),
+                    str::to_owned,
+                );
+            // Unlike the tint of a placement, that of a draw call is stored linear.
+            let tint = call
+                .tint
+                .map_or(tint, |draw| std::array::from_fn(|i| tint[i] * draw[i]));
+            let vertices = call.vertices;
+            let material = self.material_file(&path)?;
+            let (material, overlay) = match material {
+                WorldMaterial::Tool => continue,
+                WorldMaterial::Visible(file) => {
+                    let overlay = is_overlay(&file);
+                    (Some(self.material(&file, tint)?), overlay)
+                }
+                WorldMaterial::Missing => (None, false),
+            };
+            let buffer = self.infos[model].meshes[mesh]
+                .buffers
+                .get(vertices)
+                .ok_or_else(|| malformed("world", format!("{name}: vertex buffer {vertices}")))?;
+            bounds = union(bounds, buffer[usize::from(overlay)]);
+            primitives.push(ScenePrimitive {
+                draw_call: d,
+                material,
+                overlay,
+            });
+        }
+        if primitives.is_empty() {
+            return Ok(None);
+        }
+        check_count(self.scene.meshes.len(), "meshes")?;
+        self.budget.bytes(name.len() + size_of::<SceneMesh>())?;
+        self.scene.meshes.push(SceneMesh {
+            name,
+            model,
+            mesh,
+            set,
+            primitives,
+            bounds,
+        });
+        Ok(Some(self.scene.meshes.len() - 1))
+    }
+
+    fn push_node(&mut self, name: String, mesh: usize, affine: &Affine) -> Result<()> {
+        check_count(self.scene.nodes.len(), "nodes")?;
+        self.budget.bytes(name.len() + size_of::<SceneNode>())?;
+        self.scene.nodes.push(SceneNode {
+            name,
+            mesh,
+            matrix: place::node_matrix(affine),
+        });
+        Ok(())
+    }
+
+    fn new_set(&mut self) -> usize {
+        self.sets += 1;
+        self.sets - 1
+    }
+
+    /// The render material drawn with `tint`, made once per path and tint.
+    fn material(&mut self, file: &Material, tint: [f32; 4]) -> Result<usize> {
+        let key = (file.path.clone(), tint.map(f32::to_bits));
+        if let Some(&known) = self.material_index.get(&key) {
+            return Ok(known);
+        }
+        let gltf = convert(file, tint, &mut self.scene.images, self.texture_uri)?;
+        let index = self.scene.materials.len();
+        check_count(index, "materials")?;
+        self.budget.bytes(file.json_size())?;
+        self.scene.materials.push(SceneMaterial {
+            gltf,
+            textures: file.textures.iter().map(|(_, t)| t.clone()).collect(),
+            shader: file.shader.clone(),
+        });
+        self.material_index.insert(key, index);
+        Ok(index)
+    }
+
+    /// The material file `path` (without `_c`), read once.
+    fn material_file(&mut self, path: &str) -> Result<WorldMaterial> {
+        if let Some(known) = self.material_files.get(path) {
+            return Ok(known.clone());
+        }
+        let material = match self.data(&compiled(path))? {
+            Some(data) if is_tool_material(&data) => WorldMaterial::Tool,
+            Some(data) => WorldMaterial::Visible(Rc::new(Material::from_vmat(path, &data)?)),
+            // The game ships without some of the editor's own materials (light blockers), whose
+            // surfaces are not seen in it.
+            None if path.starts_with("materials/tools/") => WorldMaterial::Tool,
+            None => WorldMaterial::Missing,
+        };
+        self.material_files
+            .insert(path.to_owned(), material.clone());
+        Ok(material)
+    }
+}
+
+/// The editor marks navigation surfaces, triggers and other tool geometry with this attribute.
+fn is_tool_material(data: &Value) -> bool {
+    array(data.get("m_intAttributes")).iter().any(|attribute| {
+        attribute.get("m_name").and_then(Value::as_str) == Some("tools.toolsmaterial")
+    })
+}
+
+/// The model a scene object draws.
+fn renderable(object: &Value) -> Option<&str> {
+    object.get("m_renderableModel").and_then(Value::as_str)
+}
+
+/// The model an entity places.
+fn placed(entity: &Value) -> Option<&str> {
+    let text = |key| entity.get(key).and_then(Value::as_str);
+    text("model")
+        .filter(|m| !m.is_empty())
+        .filter(|_| text("classname") != Some("csgo_player_previewmodel"))
+}
+
+fn read_info(src: &(impl Source + ?Sized), packages: &[&Vpk], path: &str) -> Result<ModelInfo> {
+    let bytes = read_from(src, packages, &compiled(path))?;
+    info(&Model::read(&Resource::parse(&bytes)?)?)
+}
+
+/// What the scene needs of a model.
+fn info(model: &Model) -> Result<ModelInfo> {
+    let meshes = model
+        .meshes
+        .iter()
+        .map(|mesh| {
+            Ok(MeshInfo {
+                name: mesh.name.clone(),
+                draw_calls: mesh
+                    .primitives
+                    .iter()
+                    .map(|p| DrawCall {
+                        vertices: p.vertices,
+                        material: p.material.clone(),
+                        tint: p.tint,
+                    })
+                    .collect(),
+                buffers: mesh
+                    .vertices
+                    .iter()
+                    .map(|v| {
+                        let lifted = overlay_positions(v)?;
+                        Ok([bounds_of(&v.positions), bounds_of(&lifted)])
+                    })
+                    .collect::<Result<_>>()?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(ModelInfo {
+        meshes,
+        groups: model.material_groups.clone(),
+    })
+}
+
+/// The positions of `vertices` lifted along their normals, as an overlay's are.
+pub(super) fn overlay_positions(vertices: &Vertices) -> Result<Vec<[f32; 3]>> {
+    let Some(normals) = &vertices.normals else {
+        return Ok(vertices.positions.clone());
+    };
+    // CS2 aggregate meshes can carry normal streams whose length does not match positions.
+    // Fall back to unlifted positions rather than dropping the entire static mesh.
+    if normals.len() != vertices.positions.len() {
+        return Ok(vertices.positions.clone());
+    }
+    Ok(vertices
+        .positions
+        .iter()
+        .zip(normals)
+        .map(|(p, n)| {
+            std::array::from_fn(|i| {
+                let v = p[i] + n[i] * OVERLAY_LIFT;
+                if v.is_finite() { v } else { 0.0 }
+            })
+        })
+        .collect())
+}
+
+/// Whether the material is drawn over other geometry (decals, path borders).
+fn is_overlay(material: &Material) -> bool {
+    material.int("F_OVERLAY") == 1
+        || material.int("F_DEPTHBIAS") == 1
+        || material.int("F_DEPTH_BIAS") == 1
+        || material.shader.ends_with("static_overlay.vfx")
+        || material.shader == "citadel_overlay.vfx"
+}
+
+pub(super) fn bounds_of(points: &[[f32; 3]]) -> Option<Bounds> {
+    let mut out: Option<Bounds> = None;
+    for p in points {
+        let b = out.get_or_insert([*p, *p]);
+        for i in 0..3 {
+            b[0][i] = b[0][i].min(p[i]);
+            b[1][i] = b[1][i].max(p[i]);
+        }
+    }
+    out
+}
+
+fn union(a: Option<Bounds>, b: Option<Bounds>) -> Option<Bounds> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some([
+            std::array::from_fn(|i| a[0][i].min(b[0][i])),
+            std::array::from_fn(|i| a[1][i].max(b[1][i])),
+        ]),
+        (a, b) => a.or(b),
+    }
+}
+
+fn check_count(count: usize, what: &str) -> Result<()> {
+    if count >= MAX_ITEMS {
+        return Err(malformed("world", format!("more than {MAX_ITEMS} {what}")));
+    }
+    Ok(())
+}
+
+pub(super) fn array(value: Option<&Value>) -> &[Value] {
+    value.and_then(Value::as_array).unwrap_or_default()
+}
+
+fn vector4(value: Option<&Value>) -> [f32; 4] {
+    let items = array(value);
+    std::array::from_fn(|i| items.get(i).and_then(Value::as_f64).unwrap_or(0.0) as f32)
+}
+
+/// The scene object index addresses the regular placements, separately from aggregates.
+fn world_material_overrides(node: &Value) -> Result<HashMap<usize, PlacementOverrides<'_>>> {
+    let rows = array(node.get("m_materialOverrides"));
+    check_count(rows.len(), "material overrides")?;
+    let mut by_object = HashMap::<usize, PlacementOverrides<'_>>::new();
+    for row in rows {
+        let index = |key| {
+            row.get(key)
+                .and_then(Value::as_u64)
+                .and_then(|number| u32::try_from(number).ok())
+                .ok_or_else(|| malformed("world", format!("material override has no valid {key}")))
+        };
+        let material = row
+            .get("m_pMaterial")
+            .and_then(Value::as_str)
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| malformed("world", "material override has no material"))?;
+        let object = index("m_nSceneObjectIndex")? as usize;
+        let mesh = index("m_nSubSceneObject")? as usize;
+        let draw = index("m_nDrawCallIndex")?;
+        let overrides = by_object.entry(object).or_default();
+        if draw == u32::MAX {
+            overrides.whole.get_or_insert(material);
+        } else {
+            overrides
+                .meshes
+                .entry(mesh)
+                .or_default()
+                .insert(draw as usize, material);
+        }
+    }
+    Ok(by_object)
+}
+
+/// The compiled file of resource `path` (`x.vmdl` is `x.vmdl_c`).
+fn compiled(path: &str) -> String {
+    if path.ends_with("_c") {
+        path.to_owned()
+    } else {
+        format!("{path}_c")
+    }
+}
+
+/// A path's file name without its extension.
+fn stem(path: &str) -> &str {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    file.rsplit_once('.').map_or(file, |(stem, _)| stem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv3::Object;
+    use crate::source::SliceSource;
+
+    #[test]
+    fn world_meshes_keep_visible_draw_calls_and_omit_editor_surfaces() {
+        let mut attribute = Object::default();
+        attribute.push(
+            "m_name".to_owned(),
+            Value::String("tools.toolsmaterial".to_owned()),
+        );
+        attribute.push("m_nValue".to_owned(), Value::Int(1));
+        let mut data = Object::default();
+        data.push(
+            "m_intAttributes".to_owned(),
+            Value::Array(vec![Value::Object(attribute)]),
+        );
+        assert!(is_tool_material(&Value::Object(data)));
+        let source = SliceSource::<Vec<u8>>::default();
+        let texture_name = |name: &str| name.to_owned();
+        let mut builder = Builder::new(&source, &[], &texture_name);
+        builder
+            .material_files
+            .insert("tool.vmat".to_owned(), WorldMaterial::Tool);
+        builder.infos.push(ModelInfo {
+            meshes: vec![MeshInfo {
+                name: "surface".to_owned(),
+                draw_calls: ["tool.vmat", "visible.vmat"]
+                    .map(|material| DrawCall {
+                        vertices: 0,
+                        material: material.to_owned(),
+                        tint: None,
+                    })
+                    .into(),
+                buffers: vec![[None, None]],
+            }],
+            groups: Vec::new(),
+        });
+        let mesh = |draw_calls| MeshSpec {
+            model: 0,
+            mesh: 0,
+            name: "surface".to_owned(),
+            set: 0,
+            draw_calls,
+            tint: [1.0; 4],
+            skin: None,
+            overrides: None,
+        };
+        assert!(builder.make_mesh(mesh(0..1)).unwrap().is_none());
+        let kept = builder
+            .make_mesh(mesh(0..2))
+            .unwrap()
+            .expect("a visible surface");
+        let draws = &builder.scene.meshes[kept].primitives;
+        assert_eq!(draws.len(), 1);
+        assert_eq!(draws[0].draw_call, 1);
+    }
+
+    #[test]
+    fn a_world_skin_keeps_the_material_slots_of_a_multi_material_mesh() {
+        let model = ModelInfo {
+            meshes: Vec::new(),
+            groups: vec![
+                ("0".into(), vec!["base".into(), "trim".into()]),
+                ("1".into(), vec!["dark_base".into(), "dark_trim".into()]),
+            ],
+        };
+        assert_eq!(model.material("base", Some(1)), "dark_base");
+        assert_eq!(model.material("trim", Some(1)), "dark_trim");
+        assert_eq!(model.material("overlay", Some(1)), "overlay");
+    }
+
+    #[test]
+    fn an_overlay_is_lifted_one_centimetre_above_its_surface() {
+        let vertices = Vertices {
+            positions: vec![[15.0, 0.0, 25.0]],
+            normals: Some(vec![[0.0, 1.0, 0.0]]),
+            ..Vertices::default()
+        };
+        assert_eq!(overlay_positions(&vertices).unwrap(), [[15.0, 0.01, 25.0]]);
+    }
+
+    fn override_row(entries: &[(&str, Value)]) -> Value {
+        let mut object = Object::default();
+        for (key, value) in entries {
+            object.push((*key).to_owned(), value.clone());
+        }
+        Value::Object(object)
+    }
+
+    fn override_table(rows: Vec<Value>) -> Value {
+        override_row(&[("m_materialOverrides", Value::Array(rows))])
+    }
+
+    #[test]
+    fn override_rows_require_nonnegative_indices_and_a_material() {
+        let valid = [
+            ("m_nSceneObjectIndex", Value::UInt(0)),
+            ("m_nSubSceneObject", Value::UInt(0)),
+            ("m_nDrawCallIndex", Value::UInt(0)),
+            ("m_pMaterial", Value::String("custom.vmat".into())),
+        ];
+        for omitted in 0..valid.len() {
+            let mut fields = valid.to_vec();
+            fields.remove(omitted);
+            assert!(
+                world_material_overrides(&override_table(vec![override_row(&fields)])).is_err()
+            );
+        }
+        for invalid in [Value::Int(-1), Value::String("".into())] {
+            let mut fields = valid.clone();
+            let index = if matches!(invalid, Value::Int(_)) {
+                2
+            } else {
+                3
+            };
+            fields[index].1 = invalid;
+            assert!(
+                world_material_overrides(&override_table(vec![override_row(&fields)])).is_err()
+            );
+        }
+        assert!(
+            world_material_overrides(&override_table(vec![Value::Null; MAX_ITEMS + 1])).is_err()
+        );
+    }
+
+    #[test]
+    fn large_override_tables_charge_for_filtered_draws_before_exporting_them() {
+        const DRAWS: usize = 16_384;
+        let table = override_table(
+            (0..DRAWS)
+                .map(|draw| {
+                    override_row(&[
+                        ("m_nSceneObjectIndex", Value::UInt(0)),
+                        ("m_nSubSceneObject", Value::UInt(0)),
+                        ("m_nDrawCallIndex", Value::UInt(draw as u64)),
+                        ("m_pMaterial", Value::String("tool.vmat".into())),
+                    ])
+                })
+                .collect(),
+        );
+        let overrides = world_material_overrides(&table).unwrap();
+        let indexed = &overrides[&0];
+        for draw in (0..DRAWS).rev() {
+            assert_eq!(indexed.material(0, draw), Some("tool.vmat"));
+        }
+        assert_eq!(indexed.material(0, DRAWS), None);
+        assert_eq!(indexed.material(1, 0), None);
+        let source = SliceSource::<Vec<u8>>::default();
+        let mut builder = Builder::new(&source, &[], &str::to_owned);
+        builder.budget = Budget::new(128);
+        builder
+            .material_files
+            .insert("tool.vmat".into(), WorldMaterial::Tool);
+        builder.infos.push(ModelInfo {
+            meshes: vec![MeshInfo {
+                name: "large".into(),
+                draw_calls: (0..DRAWS)
+                    .map(|_| DrawCall {
+                        vertices: 0,
+                        material: "tool.vmat".into(),
+                        tint: None,
+                    })
+                    .collect(),
+                buffers: vec![[None, None]],
+            }],
+            groups: Vec::new(),
+        });
+        let result = builder.make_mesh(MeshSpec {
+            model: 0,
+            mesh: 0,
+            name: "large".into(),
+            set: 0,
+            draw_calls: 0..DRAWS,
+            tint: [1.0; 4],
+            skin: None,
+            overrides: overrides.get(&0),
+        });
+        assert!(result.unwrap_err().to_string().contains("more than it may"));
+    }
+
+    #[test]
+    fn a_missing_tools_material_is_not_drawn_and_any_other_missing_one_is() {
+        let source = SliceSource::<Vec<u8>>::default();
+        let mut builder = Builder::new(&source, &[], &str::to_owned);
+        for (path, drawn) in [
+            ("materials/tools/toolsblocklight.vmat", false),
+            ("materials/stone.vmat", true),
+        ] {
+            let material = builder.material_file(path).unwrap();
+            assert_eq!(matches!(material, WorldMaterial::Missing), drawn, "{path}");
+            assert_eq!(matches!(material, WorldMaterial::Tool), !drawn, "{path}");
+        }
+    }
+
+    #[test]
+    fn the_tint_of_a_draw_call_is_stored_linear_and_that_of_a_placement_is_not() {
+        let source = SliceSource::<Vec<u8>>::default();
+        let mut builder = Builder::new(&source, &[], &str::to_owned);
+        let material =
+            Material::from_vmat("surface.vmat", &Value::Object(Object::default())).unwrap();
+        builder.material_files.insert(
+            "surface.vmat".into(),
+            WorldMaterial::Visible(Rc::new(material)),
+        );
+        builder.infos.push(ModelInfo {
+            meshes: vec![MeshInfo {
+                name: "surface".into(),
+                draw_calls: vec![DrawCall {
+                    vertices: 0,
+                    material: "surface.vmat".into(),
+                    tint: Some([0.5, 0.25, 1.0, 0.5]),
+                }],
+                buffers: vec![[None, None]],
+            }],
+            groups: Vec::new(),
+        });
+        builder
+            .make_mesh(MeshSpec {
+                model: 0,
+                mesh: 0,
+                name: "surface".into(),
+                set: 0,
+                draw_calls: 0..1,
+                tint: linear_tint([0.5, 0.5, 0.5, 0.5]),
+                skin: None,
+                overrides: None,
+            })
+            .unwrap();
+        let color = builder.scene.materials[0].gltf.base_color;
+        // The placement has 0.5 in sRGB, which is 0.21404.
+        for (channel, draw) in color.iter().zip([0.5, 0.25, 1.0]) {
+            assert!((channel - 0.214_041 * draw).abs() < 0.000_01, "{color:?}");
+        }
+        assert_eq!(color[3], 0.25);
+    }
+
+    #[test]
+    fn a_short_normal_array_cannot_drop_an_overlay_vertex() {
+        let vertices = Vertices {
+            positions: vec![[0.0; 3]; 2],
+            normals: Some(vec![[0.0, 1.0, 0.0]]),
+            ..Vertices::default()
+        };
+        // CS2 aggregate meshes can have mismatched normal streams; the patched function
+        // falls back to unlifted positions, so the result is Ok with the same vertex count.
+        assert_eq!(overlay_positions(&vertices).unwrap().len(), 2);
+    }
+}

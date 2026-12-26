@@ -1,0 +1,40 @@
+# Upstream: https://github.com/alexstanovoy/heatel @ c8ade4f26f83cbe2d87d9745a95e21effc8baf54
+# Topic: CS2 material ORM fallback instead of aborting export
+# Apply from the heatel source root after the upstream checkout; patches are ordered vtex -> vbib -> material -> world.
+
+diff --git a/src/material/convert.rs b/src/material/convert.rs
+index e40527b..9fd9128 100644
+--- a/src/material/convert.rs
++++ b/src/material/convert.rs
+@@ -282,12 +282,21 @@ fn orm_image(
+                 role: Role::Data,
+             }))
+         }
++        // CS2 materials do not always use Dota 2's single-texture blue-channel mask layout.
++        // Keep going with the first ORM texture as a data image instead of aborting the whole
++        // world export: geometry, UVs, base colour and transparency remain usable, and the
++        // approximate PBR packing is an explicitly documented fallback.
+         _ => {
+-            let paths: Vec<&str> = orm.iter().map(|(p, _)| *p).collect();
+-            Err(malformed(
+-                "material",
+-                format!("occlusion/roughness/metallic packing of {paths:?}"),
+-            ))
++            if let Some((path, _)) = orm.first() {
++                Ok(images.get(format!("orm:{path}"), || ExportedTexture {
++                    vtex: (*path).to_owned(),
++                    uri: orm_uri(&texture_uri(path)),
++                    pack: Some(Pack::Orm),
++                    role: Role::Data,
++                }))
++            } else {
++                Err(malformed("material", "empty ORM list"))
++            }
+         }
+     }
+ }
+@@ -437,3 +446,4 @@ mod tint_tests {
+         }
+     }
+ }
++

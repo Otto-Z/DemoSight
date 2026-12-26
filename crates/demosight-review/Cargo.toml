@@ -1,0 +1,13 @@
+[package]
+name = "demosight-review"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+demosight-domain = { path = "../demosight-domain" }
+demosight-demo = { path = "../demosight-demo" }
+
+[lints]
+workspace = true

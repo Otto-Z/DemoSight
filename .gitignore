@@ -1,0 +1,9 @@
+/target/
+/dist/
+*.pdb
+*.log
+.demosight-local/
+.otto-local/
+.env
+/docs/batches/C1-evidence/
+/docs/batches/goldens/

@@ -1,0 +1,28 @@
+[package]
+name = "demosight-testkit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
+
+[dependencies]
+demosight-domain = { path = "../demosight-domain" }
+demosight-demo = { path = "../demosight-demo" }
+demosight-app = { path = "../demosight-app" }
+demosight-render3d = { path = "../demosight-render3d" }
+demosight-playback = { path = "../demosight-playback" }
+demosight-logging = { path = "../demosight-logging" }
+demosight-assets = { path = "../demosight-assets" }
+tracing = "0.1.45"
+serde.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "demosight-testkit"
+path = "src/main.rs"
+
+[lints]
+workspace = true

@@ -1,0 +1,15 @@
+[package]
+name = "demosight-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+cpal = "0.18.2"
+demosight-domain = { path = "../demosight-domain" }
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

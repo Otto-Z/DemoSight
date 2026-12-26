@@ -1,0 +1,40 @@
+# Upstream: https://github.com/alexstanovoy/heatel @ c8ade4f26f83cbe2d87d9745a95e21effc8baf54
+# Topic: CS2 aggregate mesh normal-count fallback
+# Apply from the heatel source root after the upstream checkout; patches are ordered vtex -> vbib -> material -> world.
+
+diff --git a/src/world/scene.rs b/src/world/scene.rs
+index 7e2a312..8b1b5f7 100644
+--- a/src/world/scene.rs
++++ b/src/world/scene.rs
+@@ -616,11 +616,10 @@ pub(super) fn overlay_positions(vertices: &Vertices) -> Result<Vec<[f32; 3]>> {
+     let Some(normals) = &vertices.normals else {
+         return Ok(vertices.positions.clone());
+     };
++    // CS2 aggregate meshes can carry normal streams whose length does not match positions.
++    // Fall back to unlifted positions rather than dropping the entire static mesh.
+     if normals.len() != vertices.positions.len() {
+-        return Err(malformed(
+-            "world",
+-            "overlay normals and positions have different counts",
+-        ));
++        return Ok(vertices.positions.clone());
+     }
+     Ok(vertices
+         .positions
+@@ -962,11 +961,10 @@ mod tests {
+             normals: Some(vec![[0.0, 1.0, 0.0]]),
+             ..Vertices::default()
+         };
+-        assert!(
+-            overlay_positions(&vertices)
+-                .unwrap_err()
+-                .to_string()
+-                .contains("different counts")
+-        );
++        // CS2 aggregate meshes can have mismatched normal streams; the patched function
++        // falls back to unlifted positions, so the result is Ok with the same vertex count.
++        assert_eq!(overlay_positions(&vertices).unwrap().len(), 2);
+     }
+ }
++
++

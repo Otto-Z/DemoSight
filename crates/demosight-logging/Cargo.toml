@@ -1,0 +1,15 @@
+[package]
+name = "demosight-logging"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+demosight-platform = { path = "../demosight-platform" }
+tracing = "0.1.45"
+tracing-appender = "0.2.6"
+tracing-subscriber = { version = "0.3.24", default-features = false, features = ["fmt", "std", "chrono", "env-filter"] }
+
+[lints]
+workspace = true

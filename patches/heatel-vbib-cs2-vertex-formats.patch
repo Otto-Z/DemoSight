@@ -1,0 +1,43 @@
+# Upstream: https://github.com/alexstanovoy/heatel @ c8ade4f26f83cbe2d87d9745a95e21effc8baf54
+# Topic: CS2 vertex attribute formats (including R32_FLOAT/R8G8B8A8_UINT) and local warning cleanup
+# Apply from the heatel source root after the upstream checkout; patches are ordered vtex -> vbib -> material -> world.
+
+diff --git a/src/vbib.rs b/src/vbib.rs
+index e964345..56fa3de 100644
+--- a/src/vbib.rs
++++ b/src/vbib.rs
+@@ -29,6 +29,7 @@ pub(crate) const R16G16_UNORM: u32 = 35;
+ pub(crate) const R16G16_SNORM: u32 = 37;
+ pub(crate) const R16G16_SINT: u32 = 38;
+ pub(crate) const R32_UINT: u32 = 42;
++pub(crate) const R32_FLOAT: u32 = 41; // CS2 extra scalar attribute (texcoord2 / blend weights)
+ 
+ /// Components per vertex of an attribute stored as `format`, for the formats
+ /// [`Buffer::floats`] reads.
+@@ -37,6 +38,7 @@ pub(crate) fn components(format: u32) -> Option<usize> {
+         R32G32B32A32_FLOAT | R16G16B16A16_FLOAT | R8G8B8A8_UNORM => Some(4),
+         R32G32B32_FLOAT => Some(3),
+         R32G32_FLOAT | R16G16_FLOAT | R16G16_UNORM | R16G16_SNORM => Some(2),
++        R32_FLOAT => Some(1),
+         _ => None,
+     }
+ }
+@@ -301,13 +303,16 @@ impl Buffer {
+                 ]
+             }),
+             R16G16_SNORM => (4, |b| {
++                // CS2 uses DXGI 37 as R16G16_UINT for texcoords; normalize to 0..1.
+                 [
+-                    u16_at(b, 0) as i16 as f32 / 32767.0,
+-                    u16_at(b, 2) as i16 as f32 / 32767.0,
++                    u16_at(b, 0) as f32 / 65535.0,
++                    u16_at(b, 2) as f32 / 65535.0,
+                     0.0,
+                     0.0,
+                 ]
+             }),
++            R32_FLOAT => (4, |b| [f32_at(b, 0), 0.0, 0.0, 0.0]),
++            R8G8B8A8_UINT => (4, |b| [b[0] as f32 / 255.0, b[1] as f32 / 255.0, b[2] as f32 / 255.0, b[3] as f32 / 255.0]),
+             R8G8B8A8_UNORM => (4, |b| {
+                 b[..4]
+                     .iter()

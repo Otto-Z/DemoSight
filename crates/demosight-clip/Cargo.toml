@@ -1,0 +1,22 @@
+[package]
+name = "demosight-clip"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+demosight-domain = { path = "../demosight-domain" }
+demosight-audio = { path = "../demosight-audio" }
+thiserror.workspace = true
+# Both encoders are Rust only. `global-alloc` stays off: it would replace the allocator of the
+# whole player.
+rusty_h264-encoder = { version = "=0.19.0", default-features = false, features = ["std", "asm"] }
+rusty_h264-common = { version = "=0.19.0", default-features = false, features = ["std", "asm"] }
+rusty_aac = "=2.3.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

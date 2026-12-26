@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+exclude = ["vendor/heatel"]
+members = [
+    "crates/demosight-audio",
+    "crates/demosight-domain",
+    "crates/demosight-analysis",
+    "crates/demosight-review",
+    "crates/demosight-history",
+    "crates/demosight-platform",
+    "crates/demosight-demo",
+    "crates/demosight-playback",
+    "crates/demosight-map2d",
+    "crates/demosight-assets",
+    "crates/demosight-render3d",
+    "crates/demosight-clip",
+    "crates/demosight-app",
+    "crates/demosight-testkit",
+    "crates/demosight-logging",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+rust-version = "1.95"
+
+[workspace.dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.17"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+

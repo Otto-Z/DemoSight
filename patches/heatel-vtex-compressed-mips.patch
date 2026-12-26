@@ -1,0 +1,36 @@
+# Upstream: https://github.com/alexstanovoy/heatel @ c8ade4f26f83cbe2d87d9745a95e21effc8baf54
+# Topic: CS2 compressed mip extra-data compatibility
+# Apply from the heatel source root after the upstream checkout; patches are ordered vtex -> vbib -> material -> world.
+
+diff --git a/src/texture/vtex.rs b/src/texture/vtex.rs
+index ae3e3df..293f78e 100644
+--- a/src/texture/vtex.rs
++++ b/src/texture/vtex.rs
+@@ -484,10 +484,19 @@ impl Header {
+         for _ in 0..count {
+             let (kind, pos) = (list.u32()?, start + list.pos());
+             let (offset, size) = (list.u32()? as usize, list.u32()? as usize);
+-            let payload = pos
++            let from = pos
+                 .checked_add(offset)
+-                .and_then(|from| data.get(from..from.checked_add(size)?))
+-                .ok_or_else(|| malformed(WHAT, "extra data runs past the end"))?;
++                .ok_or_else(|| malformed(WHAT, "extra data offset"))?;
++            let payload = if kind == EXTRA_COMPRESSED_MIPS {
++                // The extra entry's `size` covers only the fixed 12-byte header. Valve's
++                // compressed-mip reader then reads the mip size table that immediately follows
++                // the entry inside the DATA block, so do not truncate at `size`.
++                data.get(from..)
++                    .ok_or_else(|| malformed(WHAT, "compressed mip data runs past the end"))?
++            } else {
++                data.get(from..from.checked_add(size).ok_or_else(|| malformed(WHAT, "extra data size overflow"))?)
++                    .ok_or_else(|| malformed(WHAT, "extra data runs past the end"))?
++            };
+             match kind {
+                 EXTRA_SHEET => self.sheet = sheet::read(payload)?,
+                 EXTRA_COMPRESSED_MIPS => self.compressed = Some(self.compressed_mips(payload)?),
+@@ -647,3 +656,4 @@ fn dxt5_colour_as_bc1(block: &[u8; 16]) -> [u8; 8] {
+     out[4..].copy_from_slice(&indices.to_le_bytes());
+     out
+ }
++

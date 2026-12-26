@@ -1,0 +1,29 @@
+[package]
+name = "demosight-render3d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+demosight-domain = { path = "../demosight-domain" }
+demosight-assets = { path = "../demosight-assets" }
+wgpu = "30.0"
+glam = "0.34.3"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+
+
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+pollster = "1.0.3"
+demosight-analysis = { path = "../demosight-analysis" }
+demosight-demo = { path = "../demosight-demo" }
+sha2 = "0.10.9"
+serde.workspace = true
+tempfile = "3.27.0"
+png = "0.18.1"
+heatel = { path = "../../vendor/heatel", default-features = false }
