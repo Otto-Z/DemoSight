@@ -292,7 +292,7 @@ fn check(demo_path: &Path, floors: &mut Floors<'_>) -> Result<(), String> {
         }
     }
     println!(
-        "计分：录像自带 {} 人，按回合击杀算出 {} 人，不一致 {} 人",
+        "计分：录像自带 {} 人（awpy 双助攻口径），按回合击杀算出 {} 人（CS2 单助攻口径），不一致 {} 人",
         recorded.len(),
         computed.len(),
         mismatches.len()
@@ -342,37 +342,14 @@ fn check(demo_path: &Path, floors: &mut Floors<'_>) -> Result<(), String> {
 }
 
 /// K/D/A per player from the round kills of the review data (`ReviewMatch`): each round's
-/// kill list is what the player sees in the round summary. A kill of an opponent gives the
-/// attacker a kill, the victim a death, and the recorded assister an assist. Knife rounds are
-/// already left out by the review data.
+/// kill list is what the player sees in the round summary. Uses `ReviewMatch::stats(None)`
+/// directly so the check matches the summary page (CS2 single-assist convention).
 fn kda_from_rounds(doc: &DemoDocument) -> BTreeMap<String, (u32, u32, u32)> {
     let game = demosight_review::data::ReviewMatch::build(doc);
-    let mut totals: BTreeMap<String, (u32, u32, u32)> = BTreeMap::new();
-    for round in &game.rounds {
-        for kill in &round.kills {
-            if kill.by_opponent
-                && let Some(attacker) = kill.attacker
-                && attacker != kill.victim
-            {
-                totals
-                    .entry(game.players[attacker].id.display_key())
-                    .or_default()
-                    .0 += 1;
-            }
-            totals
-                .entry(game.players[kill.victim].id.display_key())
-                .or_default()
-                .1 += 1;
-            if let Some(assister) = kill.assister
-                && Some(assister) != kill.attacker
-                && assister != kill.victim
-            {
-                totals
-                    .entry(game.players[assister].id.display_key())
-                    .or_default()
-                    .2 += 1;
-            }
-        }
-    }
-    totals
+    let stats = game.stats(None);
+    game.players
+        .iter()
+        .zip(&stats)
+        .map(|(player, s)| (player.id.display_key(), (s.kills, s.deaths, s.assists)))
+        .collect()
 }
