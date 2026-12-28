@@ -193,4 +193,89 @@ mod tests {
         assert!(ClipPlan::new(vec![segment(0.0, 64.0, 1.0)], 64.0, 0).is_err());
         assert!(ClipPlan::new(vec![segment(0.0, 64.0 * 601.0, 1.0)], 64.0, 60).is_err());
     }
+
+    #[test]
+    fn malformed_plan_inputs_return_invalid_plan_err() {
+        let cases: &[(&str, Vec<ClipSegment>, f64, u32)] = &[
+            ("empty segments", vec![], 64.0, 60),
+            ("equal ticks", vec![segment(100.0, 100.0, 1.0)], 64.0, 60),
+            ("inverted ticks", vec![segment(200.0, 100.0, 1.0)], 64.0, 60),
+            (
+                "nan start tick",
+                vec![segment(f64::NAN, 64.0, 1.0)],
+                64.0,
+                60,
+            ),
+            (
+                "inf end tick",
+                vec![segment(0.0, f64::INFINITY, 1.0)],
+                64.0,
+                60,
+            ),
+            (
+                "neg inf start",
+                vec![segment(f64::NEG_INFINITY, 64.0, 1.0)],
+                64.0,
+                60,
+            ),
+            ("zero tick rate", vec![segment(0.0, 64.0, 1.0)], 0.0, 60),
+            (
+                "negative tick rate",
+                vec![segment(0.0, 64.0, 1.0)],
+                -64.0,
+                60,
+            ),
+            ("nan tick rate", vec![segment(0.0, 64.0, 1.0)], f64::NAN, 60),
+            (
+                "inf tick rate",
+                vec![segment(0.0, 64.0, 1.0)],
+                f64::INFINITY,
+                60,
+            ),
+            (
+                "neg inf tick rate",
+                vec![segment(0.0, 64.0, 1.0)],
+                f64::NEG_INFINITY,
+                60,
+            ),
+            ("zero fps", vec![segment(0.0, 64.0, 1.0)], 64.0, 0),
+            ("fps above max", vec![segment(0.0, 64.0, 1.0)], 64.0, 241),
+            ("fps u32 max", vec![segment(0.0, 64.0, 1.0)], 64.0, u32::MAX),
+            ("zero speed", vec![segment(0.0, 64.0, 0.0)], 64.0, 60),
+            ("negative speed", vec![segment(0.0, 64.0, -1.0)], 64.0, 60),
+            (
+                "speed below min",
+                vec![segment(0.0, 64.0, MIN_SPEED - 0.01)],
+                64.0,
+                60,
+            ),
+            (
+                "speed above max",
+                vec![segment(0.0, 64.0, MAX_SPEED + 0.01)],
+                64.0,
+                60,
+            ),
+            ("nan speed", vec![segment(0.0, 64.0, f64::NAN)], 64.0, 60),
+            (
+                "inf speed",
+                vec![segment(0.0, 64.0, f64::INFINITY)],
+                64.0,
+                60,
+            ),
+            (
+                "span overflows finite seconds",
+                vec![segment(-f64::MAX, f64::MAX, 1.0)],
+                64.0,
+                60,
+            ),
+        ];
+        for (label, segments, tick_rate, fps) in cases {
+            let err = ClipPlan::new(segments.clone(), *tick_rate, *fps)
+                .expect_err(&format!("expected Err for {label}"));
+            assert!(
+                matches!(err, ClipError::InvalidPlan(_)),
+                "{label}: unexpected {err:?}"
+            );
+        }
+    }
 }

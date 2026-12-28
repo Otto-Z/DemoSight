@@ -530,4 +530,45 @@ mod tests {
         let stream = [0, 0, 0, 1, 7, 1, 2, 0, 0, 1, 8, 3, 0, 0, 0, 1, 5, 9, 9];
         assert_eq!(units(&stream), [&[7, 1, 2][..], &[8, 3], &[5, 9, 9]]);
     }
+
+    #[test]
+    fn invalid_video_dimensions_and_fps_return_invalid_plan_err() {
+        let invalid = [
+            ("zero width", 0, 180, 30),
+            ("zero height", 320, 0, 30),
+            ("zero both", 0, 0, 30),
+            ("odd width", 321, 180, 30),
+            ("odd height", 320, 181, 30),
+            ("odd both", 17, 17, 30),
+            ("below min", 14, 14, 30),
+            ("above max width", 4098, 1080, 30),
+            ("above max height", 1920, 4098, 30),
+            ("zero fps", 320, 180, 0),
+            ("fps above max", 320, 180, 241),
+            ("fps u32 max", 320, 180, u32::MAX),
+        ];
+        for (label, width, height, fps) in invalid {
+            let cfg = VideoSettings {
+                width,
+                height,
+                fps,
+                quantizer: 25,
+            };
+            let err = cfg
+                .check()
+                .expect_err(&format!("check should reject {label}"));
+            assert!(
+                matches!(err, ClipError::InvalidPlan(_)),
+                "{label}: unexpected {err:?}"
+            );
+            assert!(
+                VideoEncoder::new(cfg).is_err(),
+                "VideoEncoder::new should reject {label}"
+            );
+            assert!(
+                crate::ClipWriter::new(cfg).is_err(),
+                "ClipWriter::new should reject {label}"
+            );
+        }
+    }
 }
