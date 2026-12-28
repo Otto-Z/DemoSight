@@ -329,6 +329,36 @@ impl DemoSightApp {
                 Err(error) => self.review.say(format!("没有清空：{error}")),
             }
         }
+        let about = "只含版本、显卡、地图和画面设置，不含路径和个人信息";
+        if c.value("复制", "反馈诊断信息", about) {
+            let info = self
+                .wgpu_state
+                .as_ref()
+                .map(|state| state.adapter.get_info());
+            let map = self.demo.as_ref().map(|demo| demo.map_name.as_str());
+            let text = diagnostic_summary(
+                env!("CARGO_PKG_VERSION"),
+                info.as_ref().map(|i| i.name.as_str()),
+                info.as_ref().map(|i| format!("{:?}", i.backend)),
+                info.as_ref().map(|i| i.driver.as_str()),
+                map,
+                &self.render_settings,
+                self.camera_settings.stretch_4_3,
+            );
+            match demosight_platform::copy_text(&text) {
+                Ok(()) => self.review.say("诊断信息已复制"),
+                Err(error) => self.review.say(format!("没有复制：{error}")),
+            }
+        }
+        let about = "反馈问题时可附上里面的日志";
+        if c.value("打开", "日志文件夹", about) {
+            let dir = demosight_logging::logs_dir();
+            if let Err(error) = std::fs::create_dir_all(&dir)
+                .and_then(|()| demosight_platform::dialogs::open_folder(&dir))
+            {
+                self.review.say(format!("文件夹没能打开：{error}"));
+            }
+        }
     }
 
     /// Where CS2 is, for computers where it was not found.
@@ -506,6 +536,58 @@ fn page_name(page: SettingsPage) -> &'static str {
         .map_or("", |(_, label)| label)
 }
 
+/// Builds a sanitized plain-text summary suitable for bug reports. Never includes local file
+/// paths, usernames, SteamIDs, player names, or demo file names.
+pub fn diagnostic_summary(
+    version: &str,
+    gpu_name: Option<&str>,
+    backend: Option<String>,
+    driver: Option<&str>,
+    map_name: Option<&str>,
+    render: &crate::render_settings::RenderSettings,
+    stretch_4_3: bool,
+) -> String {
+    let clean = |value: &str| {
+        value
+            .replace(['\\', '/', ':'], " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let on_off = |value: bool| if value { "开" } else { "关" };
+    let texture = match render.preview_texture_size {
+        PreviewTextureSize::P512 => "标准",
+        PreviewTextureSize::P1024 => "高",
+    };
+    format!(
+        "DemoSight v{version}\n系统：{}-{}\n显卡：{}\n图形后端：{}\n驱动：{}\n地图：{}\n画面设置：地图光照={} 抗锯齿={} 贴图={} 拉伸4比3={} 透视={}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        gpu_name
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未知".to_string()),
+        backend
+            .as_deref()
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未知".to_string()),
+        driver
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "未知".to_string()),
+        map_name
+            .map(clean)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "无".to_string()),
+        on_off(render.use_map_lightmap),
+        on_off(render.msaa_4x),
+        texture,
+        on_off(stretch_4_3),
+        on_off(render.xray_enabled),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +597,32 @@ mod tests {
         assert_eq!(next(&BACKGROUND_FPS, 15), 30);
         assert_eq!(next(&BACKGROUND_FPS, 60), 5);
         assert_eq!(next(&BACKGROUND_FPS, 17), 5, "a value set elsewhere");
+    }
+
+    #[test]
+    fn diagnostic_summary_contains_basics_and_strips_paths() {
+        let render = crate::render_settings::RenderSettings::default();
+        let text = diagnostic_summary(
+            "0.1.0",
+            Some("NVIDIA GeForce RTX 5060 Ti"),
+            Some("Vulkan".to_string()),
+            Some("572.00"),
+            Some("de_mirage"),
+            &render,
+            false,
+        );
+        assert!(text.contains("DemoSight v0.1.0"));
+        assert!(text.contains(std::env::consts::OS));
+        assert!(text.contains("RTX 5060 Ti"));
+        assert!(text.contains("Vulkan"));
+        assert!(text.contains("de_mirage"));
+        assert!(text.contains("地图光照="));
+        assert!(text.contains("抗锯齿="));
+        assert!(text.contains("贴图="));
+        assert!(text.contains("拉伸4比3=关"));
+        assert!(text.contains("透视="));
+        assert!(!text.contains('\\'));
+        assert!(!text.contains('/'));
+        assert!(!text.contains(':'));
     }
 }

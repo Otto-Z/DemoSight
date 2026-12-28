@@ -65,6 +65,27 @@ pub fn show_in_folder(_path: &Path) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Open a folder in the system's file manager, without waiting for it.
+#[cfg(windows)]
+pub fn open_folder(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    if !path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "folder does not exist",
+        ));
+    }
+    std::process::Command::new("explorer.exe")
+        .raw_arg(format!("\"{}\"", path.display()))
+        .spawn()?;
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_folder(_path: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(windows)]
 fn ask(
     title: &str,
