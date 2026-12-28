@@ -269,7 +269,7 @@ pub fn number(metric: Metric, ratio: Ratio) -> Option<String> {
     let value = ratio.value()?;
     Some(match (metric.unit(), metric) {
         (Unit::Share, _) => format!("{:.0}%", value * 100.0),
-        (Unit::Each, Metric::FlashedPerFlash) => format!("{value:.2}"),
+        (Unit::Each, Metric::FlashedPerFlash | Metric::KillsPerRound) => format!("{value:.2}"),
         (Unit::Each, _) => format!("{value:.1}"),
     })
 }
@@ -282,6 +282,8 @@ pub fn basis(metric: Metric, ratio: Ratio) -> String {
         Metric::OpeningTaken => format!("{all} 回合里有 {some} 次"),
         Metric::TradedDeaths => format!("{all} 次阵亡里有 {some} 次"),
         Metric::TakingPart => format!("{all} 回合里有 {some} 回合"),
+        Metric::KillsPerRound => format!("{all} 回合共 {some} 杀"),
+        Metric::HeadshotRate => format!("{all} 次击杀里有 {some} 次爆头"),
         Metric::Damage | Metric::UtilityDamage => format!("{all} 回合共 {some}"),
         Metric::FlashSuccess => format!("{all} 颗里有 {some} 颗"),
         Metric::FlashedPerFlash => format!("{all} 颗闪到 {some} 人次"),
