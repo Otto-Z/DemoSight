@@ -45,4 +45,17 @@
   - 真实数据文件夹：未变化。
 
 ### 2.4 `main` 最终总验收
-- 待合入 `main` 后运行 `shots.ps1 -Name b6-final`、`package.ps1` 与隐私/洁净审计补记。
+- 回归截图 `scripts\shots.ps1 -Name b6-final -Only 01,06,10,12,15 -Cache b5-depth-after`（退出码 0，录像载入 385ms，地图载入 1,026ms）：
+  - `01-first-person-t`：461 FPS（最慢 1% 7.9ms）
+  - `06-map`：1,154 FPS（最慢 1% 5.7ms）
+  - `10-summary`：1,998 FPS（最慢 1% 0.8ms）
+  - `12-export`：350 FPS（最慢 1% 3.7ms）
+  - `15-statistics`：7,308 FPS（最慢 1% 0.4ms）
+- 发布打包 `scripts\package.ps1`（退出码 0）：
+  - 产物：`dist\demosight-v0.1.0.zip`（SHA256：`416b0c429d0d382178a1f248a322cd7d2c3c717b8e3d77c4e099b2ae36bb506b`）
+  - 包内共 8 个文件：`demosight.exe`（31,553,536 字节）、`使用说明.txt`（8,694 字节）、`licenses/` 下 6 份许可文件；无录像、无日志、无个人数据。
+- 隐私与洁净审计：
+  - `Cargo.toml` 版本：`0.1.0`；`使用说明.txt`：UTF-8 BOM（`239,187,191`），首行 `DemoSight v0.1.0（测试版）`
+  - `docs/` 下 SteamID 命中：0 处
+  - 已跟踪 `.dem` / `.vpk` / `.vmdl_c` / `.vtex_c`：0 个
+  - `git grep -i "ottoz"`：1 处（仅 `docs/batches/DEMOSIGHT-V010.md:51` 记录审计命令本身的文本）。
