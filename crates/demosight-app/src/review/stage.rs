@@ -434,7 +434,17 @@ impl DemoSightApp {
                     }
                 }
                 crate::sight::AimView::Sight(sight) => {
-                    crate::sight::paint_sight(painter, picture.place, picture.aim, sight);
+                    let blur = crate::sight::sniper_blur(
+                        self.hud_settings.sniper_move_blur,
+                        figure.speed_xy,
+                    );
+                    crate::sight::paint_sight_with_blur(
+                        painter,
+                        picture.place,
+                        picture.aim,
+                        sight,
+                        blur,
+                    );
                 }
             }
         }

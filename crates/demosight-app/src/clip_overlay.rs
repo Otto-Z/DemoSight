@@ -3,7 +3,7 @@
 //! grey, with the team colours only on names.
 
 use crate::hud_data::{CrosshairModel, HudBottomModel, HudModel, HudTopModel, KillFeedEntry};
-use crate::sight::{AimView, aim_view, paint_sight};
+use crate::sight::{AimView, aim_view, paint_sight_with_blur, sniper_blur};
 use demosight_domain::Team;
 use eframe::egui;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Vec2};
@@ -22,6 +22,10 @@ pub struct ClipOverlay<'a> {
     pub first_person: bool,
     pub alive: bool,
     pub scoped: bool,
+    /// Player horizontal speed (CS2 units/s) from `TickStore::velocity_at`, for sniper blur.
+    pub player_speed_xy: f32,
+    /// Whether sniper scope movement blur is enabled (mirrors `HudSettings::sniper_move_blur`).
+    pub sniper_move_blur: bool,
     /// How white a flashbang makes the screen, from 0 to 1.
     pub flash: f32,
     pub speed: f64,
@@ -72,7 +76,10 @@ fn paint_aim(painter: &egui::Painter, rect: Rect, overlay: &ClipOverlay<'_>) {
     ) {
         AimView::None => {}
         AimView::Crosshair => paint_crosshair(painter, rect, crosshair),
-        AimView::Sight(sight) => paint_sight(painter, rect, rect.center(), sight),
+        AimView::Sight(sight) => {
+            let blur = sniper_blur(overlay.sniper_move_blur, overlay.player_speed_xy);
+            paint_sight_with_blur(painter, rect, rect.center(), sight, blur);
+        }
     }
 }
 
@@ -282,6 +289,17 @@ mod tests {
 
     /// Run the real `paint_aim` in an egui context and return the shapes it painted.
     fn aim_shapes(weapon: &str, first_person: bool, alive: bool, scoped: bool) -> Vec<egui::Shape> {
+        aim_shapes_with_blur(weapon, first_person, alive, scoped, 0.0, true)
+    }
+
+    fn aim_shapes_with_blur(
+        weapon: &str,
+        first_person: bool,
+        alive: bool,
+        scoped: bool,
+        player_speed_xy: f32,
+        sniper_move_blur: bool,
+    ) -> Vec<egui::Shape> {
         let hud = overlay_hud(weapon);
         let overlay = ClipOverlay {
             hud: &hud,
@@ -289,6 +307,8 @@ mod tests {
             first_person,
             alive,
             scoped,
+            player_speed_xy,
+            sniper_move_blur,
             flash: 0.0,
             speed: 0.0,
             team_of: &|_| Team::Unknown,
@@ -407,5 +427,72 @@ mod tests {
             .filter(|shape| matches!(shape, egui::Shape::Rect(_)))
             .count();
         assert_eq!(rects, 8, "4 outline + 4 fill bars at 720p");
+    }
+
+    #[test]
+    fn exported_sniper_blur_matches_main_ui_and_respects_toggle() {
+        let moving = aim_shapes_with_blur("awp", true, true, true, 160.0, true);
+        let moving_rects: Vec<&egui::epaint::RectShape> = moving
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moving_rects.len(), 8, "6 blur + 2 core bars when moving");
+        assert!(
+            moving_rects[..6]
+                .iter()
+                .all(|rect| rect.fill.a() > 0 && rect.fill.a() < 255)
+        );
+
+        let disabled = aim_shapes_with_blur("awp", true, true, true, 160.0, false);
+        let disabled_rects: Vec<&egui::epaint::RectShape> = disabled
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            disabled_rects.len(),
+            2,
+            "toggle off forces crisp 2-bar reticle"
+        );
+        assert!(
+            disabled_rects
+                .iter()
+                .all(|rect| rect.fill == Color32::BLACK)
+        );
+
+        // Compare export path directly against calling the shared sight painter.
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 720.0));
+        let ctx = egui::Context::default();
+        let mut main_output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let blur = sniper_blur(true, 100.0);
+            paint_sight_with_blur(
+                ui.painter(),
+                rect,
+                rect.center(),
+                demosight_render3d::scope::ScopedSight::Sniper,
+                blur,
+            );
+        });
+        main_output.textures_delta.clear();
+        let mut main_rects = Vec::new();
+        for clipped in &main_output.shapes {
+            if let egui::Shape::Rect(r) = &clipped.shape {
+                main_rects.push((r.rect, r.fill));
+            }
+        }
+        let export = aim_shapes_with_blur("awp", true, true, true, 100.0, true);
+        let export_rects: Vec<(egui::Rect, Color32)> = export
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(r) => Some((r.rect, r.fill)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(export_rects, main_rects);
     }
 }

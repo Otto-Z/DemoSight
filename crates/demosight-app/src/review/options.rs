@@ -239,6 +239,11 @@ impl DemoSightApp {
         let hud = &mut self.hud_settings;
         let mut changed = c.switch(&mut hud.crosshair_enabled, "准星", "显示选手自己设置的准星");
         changed |= c.switch(
+            &mut hud.sniper_move_blur,
+            "开镜移动模糊",
+            "狙击镜随移动速度柔和虚化",
+        );
+        changed |= c.switch(
             &mut hud.kill_feed_enabled,
             "击杀信息",
             "显示最近 5 秒的击杀",

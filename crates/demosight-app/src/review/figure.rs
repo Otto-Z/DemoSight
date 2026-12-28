@@ -20,6 +20,8 @@ pub struct Figure {
     pub has_helmet: bool,
     pub has_bomb: bool,
     pub scoped: bool,
+    /// Horizontal speed (CS2 units/s) read from `TickStore::velocity_at`.
+    pub speed_xy: f32,
     pub weapon: String,
     /// The weapon's raw entity name (`awp`, `aug`, `weapon_sg556`...), for deciding what
     /// sight it uses. `weapon` is only the label shown on screen.
@@ -94,6 +96,7 @@ impl DemoSightApp {
             has_helmet: false,
             has_bomb: false,
             scoped: false,
+            speed_xy: 0.0,
             weapon: String::new(),
             weapon_key: None,
             clip: None,
@@ -123,6 +126,9 @@ impl DemoSightApp {
             return figure;
         };
         let tick = self.clock.exact_tick().get();
+        if let Some(velocity) = demo.doc.tick_store().velocity_at(id, tick) {
+            figure.speed_xy = velocity[0].hypot(velocity[1]);
+        }
         let Some(hud) = demo.doc.hud_store().player_hud(id, tick) else {
             return figure;
         };

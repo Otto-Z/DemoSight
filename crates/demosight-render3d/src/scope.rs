@@ -52,6 +52,32 @@ pub const SNIPER_SCOPE_FEATHER: f32 = 0.02;
 /// Both reference frames show two-pixel lines at 1080 px high.
 pub const SNIPER_RETICLE_WIDTH: f32 = 2.0;
 
+/// Horizontal speed (in CS2 units/s) at or below which a scoped sniper counts as
+/// counter-strafed and keeps a razor-sharp reticle with zero blur.
+pub const SNIPER_BLUR_DEADZONE_SPEED: f32 = 34.0;
+
+/// Horizontal speed (in CS2 units/s) at or above which the sniper scope movement blur reaches
+/// its maximum intensity (`1.0`).
+pub const SNIPER_BLUR_FULL_SPEED: f32 = 150.0;
+
+/// Blur values at or below this threshold draw no widened blur layers and keep the core
+/// reticle at full opacity.
+pub const SNIPER_BLUR_THRESHOLD: f32 = 0.01;
+
+/// Compute the sniper scope movement blur factor (`0.0..=1.0`) from horizontal player speed
+/// in CS2 units/s. Returns `0.0` at or below the counter-strafe deadzone (or for non-finite
+/// values) and smoothly ramps up to `1.0` at [`SNIPER_BLUR_FULL_SPEED`].
+pub fn sniper_blur_for_speed(speed_xy: f32) -> f32 {
+    if !speed_xy.is_finite() || speed_xy <= SNIPER_BLUR_DEADZONE_SPEED {
+        return 0.0;
+    }
+    let t = ((speed_xy - SNIPER_BLUR_DEADZONE_SPEED)
+        / (SNIPER_BLUR_FULL_SPEED - SNIPER_BLUR_DEADZONE_SPEED))
+        .clamp(0.0, 1.0);
+    // Smoothstep avoids a hard visual knee right as the player leaves the deadzone.
+    t * t * (3.0 - 2.0 * t)
+}
+
 /// The scope circle and reticle of a sniper scope, in pixels of the picture.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SniperScope {
@@ -63,19 +89,81 @@ pub struct SniperScope {
     pub feather: f32,
     /// Width of the black reticle lines.
     pub reticle_width: f32,
+    /// Movement blur intensity from `0.0` (razor-sharp static reticle) to `1.0` (full run).
+    pub blur: f32,
 }
 
 impl SniperScope {
-    /// The scope of a picture `height` pixels high with its aim at `center`.
+    /// The scope of a picture `height` pixels high with its aim at `center` and no blur.
     pub fn for_picture(center: [f32; 2], height: f32) -> Self {
+        Self::for_picture_with_blur(center, height, 0.0)
+    }
+
+    /// The scope of a picture `height` pixels high with its aim at `center` and movement blur
+    /// clamped into `0.0..=1.0`.
+    pub fn for_picture_with_blur(center: [f32; 2], height: f32, blur: f32) -> Self {
         let height = height.max(1.0);
         let scale = height / 1080.0;
+        let blur = if blur.is_finite() {
+            blur.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             center,
             radius: height * SNIPER_SCOPE_RADIUS,
             feather: height * SNIPER_SCOPE_FEATHER,
             reticle_width: (SNIPER_RETICLE_WIDTH * scale).round().max(1.0),
+            blur,
         }
+    }
+
+    /// Opacity (`0..=255`) of the core reticle cross. Stays fully opaque (`255`) at or below
+    /// [`SNIPER_BLUR_THRESHOLD`] and gently softens at high movement blur.
+    pub fn core_reticle_alpha(&self) -> u8 {
+        if self.blur <= SNIPER_BLUR_THRESHOLD {
+            return 255;
+        }
+        (255.0 * (1.0 - 0.5 * self.blur)).round().clamp(0.0, 255.0) as u8
+    }
+
+    /// Soft semi-transparent widened reticle bands around the crisp core lines, returned in
+    /// paint order (widest first) as `([min_x, min_y, max_x, max_y], alpha)` in picture pixels.
+    /// Empty when `self.blur <= SNIPER_BLUR_THRESHOLD`.
+    pub fn blur_layers(&self, width: f32, height: f32) -> Vec<([f32; 4], u8)> {
+        if self.blur <= SNIPER_BLUR_THRESHOLD {
+            return Vec::new();
+        }
+        const BANDS: [(f32, f32); 3] = [(9.0, 28.0), (5.0, 48.0), (2.0, 78.0)];
+        let [horizontal, vertical] = self.reticle_rects(width, height);
+        let spread_unit = (self.reticle_width * 0.5).max(0.5);
+        let mut layers = Vec::with_capacity(BANDS.len() * 2);
+        for (spread_mult, max_alpha) in BANDS {
+            let alpha = (max_alpha * self.blur).round().clamp(0.0, 255.0) as u8;
+            if alpha == 0 {
+                continue;
+            }
+            let spread = spread_mult * self.blur * spread_unit;
+            layers.push((
+                [
+                    horizontal[0],
+                    horizontal[1] - spread,
+                    horizontal[2],
+                    horizontal[3] + spread,
+                ],
+                alpha,
+            ));
+            layers.push((
+                [
+                    vertical[0] - spread,
+                    vertical[1],
+                    vertical[2] + spread,
+                    vertical[3],
+                ],
+                alpha,
+            ));
+        }
+        layers
     }
 
     /// How much of the world at distance `distance` from the centre shows through, from 0
@@ -128,12 +216,23 @@ pub struct ScopeDot {
 
 impl ScopedSight {
     /// The overlay this sight draws in a picture `height` pixels high with its aim at
-    /// `center`. `None` for a sight without an overlay.
+    /// `center` and no movement blur. `None` for a sight without an overlay.
     pub fn overlay(&self, center: [f32; 2], height: f32) -> Option<SightOverlay> {
+        self.overlay_with_blur(center, height, 0.0)
+    }
+
+    /// The overlay this sight draws in a picture `height` pixels high with its aim at
+    /// `center` and sniper movement blur `blur` (`0.0..=1.0`).
+    pub fn overlay_with_blur(
+        &self,
+        center: [f32; 2],
+        height: f32,
+        blur: f32,
+    ) -> Option<SightOverlay> {
         let height = height.max(1.0);
         match *self {
-            ScopedSight::Sniper => Some(SightOverlay::Sniper(SniperScope::for_picture(
-                center, height,
+            ScopedSight::Sniper => Some(SightOverlay::Sniper(SniperScope::for_picture_with_blur(
+                center, height, blur,
             ))),
             ScopedSight::Dot {
                 color,
@@ -295,5 +394,102 @@ mod tests {
         assert!(DEFAULT_SCOPE_DOT_COLOR[1] > DEFAULT_SCOPE_DOT_COLOR[0] + 60);
         assert!(DEFAULT_SCOPE_DOT_COLOR[1] > DEFAULT_SCOPE_DOT_COLOR[2] + 60);
         assert_eq!(DEFAULT_SCOPE_DOT_COLOR[3], 255);
+    }
+
+    #[test]
+    fn sniper_blur_for_speed_respects_deadzone_ramp_and_clamp() {
+        assert_eq!(sniper_blur_for_speed(0.0), 0.0);
+        assert_eq!(sniper_blur_for_speed(30.0), 0.0);
+        assert_eq!(sniper_blur_for_speed(SNIPER_BLUR_DEADZONE_SPEED), 0.0);
+        assert_eq!(sniper_blur_for_speed(-10.0), 0.0);
+        assert_eq!(sniper_blur_for_speed(f32::NAN), 0.0);
+        assert_eq!(sniper_blur_for_speed(f32::INFINITY), 0.0);
+        let mid = sniper_blur_for_speed(90.0);
+        assert!(mid > 0.0 && mid < 1.0, "expected ramp value, got {mid}");
+        assert!(sniper_blur_for_speed(120.0) > mid);
+        assert_eq!(sniper_blur_for_speed(SNIPER_BLUR_FULL_SPEED), 1.0);
+        assert_eq!(sniper_blur_for_speed(250.0), 1.0);
+    }
+
+    #[test]
+    fn sniper_blur_layers_are_empty_when_static_and_symmetric_when_moving() {
+        let sharp = SniperScope::for_picture([960.0, 540.0], 1080.0);
+        assert_eq!(sharp.blur, 0.0);
+        assert_eq!(sharp.core_reticle_alpha(), 255);
+        assert!(sharp.blur_layers(1920.0, 1080.0).is_empty());
+
+        let tiny_blur = SniperScope::for_picture_with_blur([960.0, 540.0], 1080.0, 0.01);
+        assert_eq!(tiny_blur.core_reticle_alpha(), 255);
+        assert!(tiny_blur.blur_layers(1920.0, 1080.0).is_empty());
+
+        let clamped = SniperScope::for_picture_with_blur([960.0, 540.0], 1080.0, 2.5);
+        assert_eq!(clamped.blur, 1.0);
+        let nan_blur = SniperScope::for_picture_with_blur([960.0, 540.0], 1080.0, f32::NAN);
+        assert_eq!(nan_blur.blur, 0.0);
+
+        for blur in [0.5_f32, 1.0_f32] {
+            let scope = SniperScope::for_picture_with_blur([960.0, 540.0], 1080.0, blur);
+            let core = scope.reticle_rects(1920.0, 1080.0);
+            let layers = scope.blur_layers(1920.0, 1080.0);
+            assert_eq!(layers.len(), 6, "3 bands x (horizontal + vertical)");
+            assert!(scope.core_reticle_alpha() < 255);
+            for pair in layers.as_chunks::<2>().0 {
+                let (h, ha) = pair[0];
+                let (v, va) = pair[1];
+                assert_eq!(ha, va);
+                assert!(ha > 0 && ha < 255);
+                // Symmetric widening around the core bar.
+                let top_pad = core[0][1] - h[1];
+                let bot_pad = h[3] - core[0][3];
+                let left_pad = core[1][0] - v[0];
+                let right_pad = v[2] - core[1][2];
+                assert!(top_pad > 0.0);
+                assert!((top_pad - bot_pad).abs() < 1e-4);
+                assert!((left_pad - right_pad).abs() < 1e-4);
+                assert!((top_pad - left_pad).abs() < 1e-4);
+            }
+            // Widest band first, increasing alpha toward the core.
+            assert!(layers[0].1 <= layers[2].1 && layers[2].1 <= layers[4].1);
+            assert!(layers[0].0[1] <= layers[2].0[1] && layers[2].0[1] <= layers[4].0[1]);
+        }
+    }
+
+    #[test]
+    fn sniper_scope_geometry_and_blur_scale_across_resolutions() {
+        let cases = [
+            ("1080p", 1920.0_f32, 1080.0_f32, 2.0_f32),
+            ("1440p", 2560.0_f32, 1440.0_f32, 3.0_f32),
+            ("4:3", 1440.0_f32, 1080.0_f32, 2.0_f32),
+            ("pip", 386.0_f32, 190.0_f32, 1.0_f32),
+        ];
+        for (name, w, h, expected_reticle) in cases {
+            let center = [w * 0.5, h * 0.5];
+            let sharp = SniperScope::for_picture(center, h);
+            assert_eq!(sharp.reticle_width, expected_reticle, "{name}");
+            assert!(
+                (sharp.radius - h * SNIPER_SCOPE_RADIUS).abs() < 1e-3,
+                "{name}"
+            );
+            assert!(
+                (sharp.feather - h * SNIPER_SCOPE_FEATHER).abs() < 1e-3,
+                "{name}"
+            );
+            assert!(sharp.blur_layers(w, h).is_empty(), "{name}");
+
+            let blurred = SniperScope::for_picture_with_blur(center, h, 0.75);
+            let layers = blurred.blur_layers(w, h);
+            assert_eq!(layers.len(), 6, "{name}");
+            let core = blurred.reticle_rects(w, h);
+            // Core stays centred and reaches edge-to-edge.
+            assert_eq!(core[0][0], 0.0, "{name}");
+            assert!(core[0][2] >= w, "{name}");
+            assert_eq!(core[1][1], 0.0, "{name}");
+            assert!(core[1][3] >= h, "{name}");
+            // Blur bands strictly widen the core bar.
+            assert!(layers[0].0[1] < core[0][1], "{name}");
+            assert!(layers[0].0[3] > core[0][3], "{name}");
+            assert!(layers[0].0[0] < core[1][0], "{name}");
+            assert!(layers[0].0[2] > core[1][2], "{name}");
+        }
     }
 }
