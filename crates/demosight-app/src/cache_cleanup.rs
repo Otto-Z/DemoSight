@@ -91,6 +91,10 @@ pub fn cleanup_app_data_dir(app_data_root: &Path, max_cache_bytes: u64) -> Clean
     report
 }
 
+/// Kept in sync with `demosight-analysis/src/cache.rs` so stale `.dsanalysis` files are still
+/// cleaned up without pulling the analysis crate into `demosight-app`.
+const ANALYSIS_FORMAT_VERSION: u32 = 3;
+
 fn scan_demos_dir(dir: &Path, report: &mut CleanupReport, current: &mut Vec<CacheEntry>) {
     let Ok(read_dir) = fs::read_dir(dir) else {
         return;
@@ -109,7 +113,7 @@ fn scan_demos_dir(dir: &Path, report: &mut CleanupReport, current: &mut Vec<Cach
         let (version, own) = if let Some(version) = parse_demo_cache_version(name) {
             (version, demosight_demo::cache::CACHE_FORMAT_VERSION)
         } else if let Some(version) = parse_analysis_cache_version(name) {
-            (version, demosight_analysis::ANALYSIS_FORMAT_VERSION)
+            (version, ANALYSIS_FORMAT_VERSION)
         } else {
             continue;
         };
@@ -374,12 +378,9 @@ mod tests {
             demosight_demo::cache::CACHE_FORMAT_VERSION.saturating_sub(1),
             'b',
         ));
-        let cur_ana = demos.join(analysis_cache_name(
-            demosight_analysis::ANALYSIS_FORMAT_VERSION,
-            'c',
-        ));
+        let cur_ana = demos.join(analysis_cache_name(ANALYSIS_FORMAT_VERSION, 'c'));
         let old_ana = demos.join(analysis_cache_name(
-            demosight_analysis::ANALYSIS_FORMAT_VERSION.saturating_sub(1),
+            ANALYSIS_FORMAT_VERSION.saturating_sub(1),
             'd',
         ));
         let unknown_in_demos = demos.join("user-note.dscache");
@@ -467,10 +468,7 @@ mod tests {
                 demosight_demo::cache::CACHE_FORMAT_VERSION + 1,
                 'a',
             )),
-            demos.join(analysis_cache_name(
-                demosight_analysis::ANALYSIS_FORMAT_VERSION + 1,
-                'b',
-            )),
+            demos.join(analysis_cache_name(ANALYSIS_FORMAT_VERSION + 1, 'b')),
         ];
         for path in &newer {
             fs::write(path, [1u8; 64]).unwrap();

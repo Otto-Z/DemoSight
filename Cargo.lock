@@ -939,7 +939,6 @@ version = "0.1.0"
 dependencies = [
  "awpy",
  "blake3",
- "demosight-analysis",
  "demosight-assets",
  "demosight-audio",
  "demosight-clip",

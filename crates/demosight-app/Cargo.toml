@@ -19,7 +19,6 @@ path = "src/bin/audio_probe.rs"
 
 [dependencies]
 demosight-domain = { path = "../demosight-domain" }
-demosight-analysis = { path = "../demosight-analysis" }
 demosight-audio = { path = "../demosight-audio" }
 demosight-platform = { path = "../demosight-platform" }
 demosight-logging = { path = "../demosight-logging" }
