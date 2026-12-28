@@ -147,16 +147,6 @@ pub enum BackgroundMsg {
         result: Result<AudioRuntimeData, String>,
     },
     LibraryScan(crate::demo_library::LibraryScanResult),
-    AnalysisCatalog {
-        generation: u64,
-        session_id: SessionId,
-        result: Result<Box<(crate::analysis_data::AnalysisCatalog, f64)>, String>,
-    },
-    RouteDemo {
-        generation: u64,
-        primary_session: SessionId,
-        result: Result<crate::analysis_ui::RouteDemoLoaded, LoadError>,
-    },
 }
 
 pub struct AudioRuntimeData {
@@ -336,7 +326,6 @@ pub struct DemoSightApp {
     pub grenade_index: GrenadeIndex,
     pub audio_cursor: AudioCueCursor,
     pub audio_cursor_scratch: Vec<(i32, demosight_audio::CueKind)>,
-    pub analysis: crate::analysis_ui::AnalysisUiState,
     pub hud_settings: crate::hud_settings::HudSettings,
     pub hud_settings_diag: Option<String>,
     pub hud_model_cache: Option<HudModelCache>,
@@ -659,7 +648,6 @@ impl DemoSightApp {
             grenade_index: GrenadeIndex::default(),
             audio_cursor: AudioCueCursor::default(),
             audio_cursor_scratch: Vec::with_capacity(256),
-            analysis: crate::analysis_ui::AnalysisUiState::default(),
             follow_from_behind: true,
             watching_fallen: [false; demosight_render3d::FIVE_VIEW_COUNT],
             show_input_panel: false,
@@ -880,7 +868,6 @@ impl DemoSightApp {
     /// its cancellation token is triggered and the new session starts anyway (P1-1).
     pub fn open_demo(&mut self, path: PathBuf) {
         let (request, token) = self.loading.begin_demo(path.clone());
-        self.reset_analysis_for_new_session(request.session_id);
         let session_id = request.session_id;
         // begin_demo already cancelled every previous session token; the fresh token must
         // remain live so this request can actually publish its result. Drop UI payloads and
@@ -1799,7 +1786,6 @@ impl DemoSightApp {
     }
 
     pub fn poll_background(&mut self) {
-        self.poll_analysis();
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 BackgroundMsg::DemoProgress {
@@ -2134,40 +2120,6 @@ impl DemoSightApp {
                     self.audio = GameAudioEngine::new(data.timeline);
                     self.audio.reset_cursor();
                 }
-                BackgroundMsg::AnalysisCatalog {
-                    generation,
-                    session_id,
-                    result,
-                } => {
-                    if generation != self.analysis.generation
-                        || self.analysis.session_id != Some(session_id)
-                    {
-                        continue;
-                    }
-                    match result {
-                        Ok(catalog) => {
-                            self.analysis.last_catalog_build_ms = Some(catalog.1);
-                            self.analysis.catalog = Some(Arc::new(catalog.0));
-                            self.analysis.phase = crate::analysis_ui::AnalysisPhase::Ready;
-                            self.analysis.job = None;
-                            self.analysis.filter_result = None;
-                            self.refresh_analysis_filter();
-                        }
-                        Err(error) => {
-                            self.analysis.phase = crate::analysis_ui::AnalysisPhase::Failed;
-                            self.analysis
-                                .diagnostics
-                                .push(format!("分析目录构建失败：{error}"));
-                        }
-                    }
-                }
-                BackgroundMsg::RouteDemo {
-                    generation,
-                    primary_session,
-                    result,
-                } => {
-                    self.handle_route_demo_loaded(generation, primary_session, result);
-                }
                 BackgroundMsg::Audio {
                     session_id,
                     result: Err(e),
@@ -2223,11 +2175,6 @@ impl DemoSightApp {
             ctx.request_repaint();
         }
         true
-    }
-
-    pub fn refresh_analysis_lifecycle(&mut self) {
-        self.poll_analysis();
-        self.maybe_start_analysis();
     }
 
     /// Load and cache the local weapon speed table once, read-only.
@@ -2983,49 +2930,6 @@ impl DemoSightApp {
             .filter(|_| self.camera_mode == CameraMode::FirstPerson)
             .map(|player| self.fire_effects.flashes.alpha_at(player, fractional_tick))
             .unwrap_or(0.0);
-        let mut heatmap_decals: Vec<EffectDecal> = Vec::new();
-        for layer in self.heatmap_layers() {
-            let color = match layer.kind {
-                HeatmapKind::Standing => [0.25, 0.85, 0.45],
-                HeatmapKind::Death => [0.95, 0.25, 0.25],
-                HeatmapKind::Shot => [1.0, 0.72, 0.2],
-            };
-            for cell in &layer.cells {
-                if heatmap_decals.len() >= MAX_EFFECT_DECALS {
-                    break;
-                }
-                let alpha = (0.16 + 0.42 * cell.intensity.clamp(0.0, 1.0)).clamp(0.0, 0.75);
-                heatmap_decals.push(effect_decal_from_world(
-                    [cell.center.x, cell.center.y, cell.center.z],
-                    [0.0, 0.0, 1.0],
-                    cell.half_size_world,
-                    color,
-                    alpha,
-                ));
-            }
-        }
-        let mut route_lines: Vec<EffectLine> = Vec::new();
-        if let Some(comparison) = self.analysis.route_compare.comparison.as_ref() {
-            let overlay = crate::analysis_route::overlay_from_comparison(
-                comparison,
-                self.analysis.route_compare.time_seconds,
-            );
-            for segment in &overlay.segments {
-                if route_lines.len() >= 4096 {
-                    break;
-                }
-                let color = match segment.role {
-                    crate::analysis_route::RouteOverlayRole::Primary => [0.25, 0.85, 1.0, 0.85],
-                    crate::analysis_route::RouteOverlayRole::Secondary => [1.0, 0.45, 0.85, 0.85],
-                };
-                route_lines.push(effect_line_from_world(
-                    [segment.from.x, segment.from.y, segment.from.z],
-                    [segment.to.x, segment.to.y, segment.to.z],
-                    4.0,
-                    color,
-                ));
-            }
-        }
         if let Some(renderer) = self.render3d.as_mut() {
             let ct_model_path = self
                 .map
@@ -3421,8 +3325,6 @@ impl DemoSightApp {
                     }
                 }
             }
-            effect_decals.extend(heatmap_decals);
-            effect_lines.extend(route_lines);
             renderer.upload_effects(&effects);
             renderer.upload_smokes(&smokes);
             renderer.upload_flames(&flames);
