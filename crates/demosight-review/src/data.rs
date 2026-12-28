@@ -727,7 +727,20 @@ impl ReviewMatch {
             .extra
             .get("assister")
             .and_then(|id| id.as_u64())
-            .and_then(|id| self.player_of(&PlayerId::canonical(Some(id), None)));
+            .and_then(|id| self.player_of(&PlayerId::canonical(Some(id), None)))
+            .filter(|&assister| {
+                let same_victim_side = matches!(
+                    (
+                        event.extra.get("assister_side").and_then(|v| v.as_str()),
+                        event.extra.get("victim_side").and_then(|v| v.as_str()),
+                    ),
+                    (Some(a), Some(v)) if !a.is_empty() && !v.is_empty() && a == v
+                );
+                assister != victim
+                    && Some(assister) != attacker
+                    && !self.same_team(assister, victim)
+                    && !same_victim_side
+            });
         let place = |player: usize| {
             store
                 .player_row(&self.players[player].id, tick - 4)
@@ -1049,7 +1062,10 @@ impl ReviewMatch {
     }
 
     fn assisted(&self, kill: &Kill, player: usize) -> bool {
-        kill.assister == Some(player) && !self.same_team(player, kill.victim)
+        kill.assister == Some(player)
+            && Some(player) != kill.attacker
+            && player != kill.victim
+            && !self.same_team(player, kill.victim)
     }
 
     /// Opponents a throw hurt, or blinded for long enough to matter.

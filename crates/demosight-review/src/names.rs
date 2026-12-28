@@ -225,6 +225,13 @@ pub fn place_label(raw: &str) -> Option<&'static str> {
         "Highway" => "高架桥",
         "Sunroom" => "阳光房",
         "Warehouse" => "仓库",
+        // Missing across Nuke pro demos
+        "Admin" => "管理室",
+        "Vending" => "售货机",
+        "Roof" => "屋顶",
+        "HutRoof" => "小屋顶",
+        "LockerRoom" => "更衣室",
+        "Observation" => "观察室",
         _ => return None,
     })
 }
@@ -270,6 +277,12 @@ mod tests {
             ("LowerMid", "下中路"),
             ("SecondMid", "二中路"),
             ("Upstairs", "楼上"),
+            ("Admin", "管理室"),
+            ("Vending", "售货机"),
+            ("Roof", "屋顶"),
+            ("HutRoof", "小屋顶"),
+            ("LockerRoom", "更衣室"),
+            ("Observation", "观察室"),
         ] {
             assert_eq!(place_label(raw), Some(expected), "{raw}");
         }

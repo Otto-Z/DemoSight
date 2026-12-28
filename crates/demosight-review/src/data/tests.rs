@@ -329,6 +329,110 @@ fn taking_part_counts_kills_assists_survival_and_traded_deaths() {
 }
 
 #[test]
+fn read_kill_filters_invalid_and_same_team_assists() {
+    let g = game(vec![round(Vec::new(), 0)]);
+    let store = demosight_demo::tickstore::TickStoreBuilder::new(0, END, RATE)
+        .finish(std::time::Instant::now())
+        .store;
+    let make_event = |attacker: usize,
+                      victim: usize,
+                      assister: Option<usize>,
+                      assister_side: Option<&str>,
+                      victim_side: Option<&str>| DemoEvent {
+        tick: Tick(LIVE + 64),
+        kind: EventKind::Kill,
+        raw_name: "player_death".to_string(),
+        actor: Some(player_id(attacker)),
+        target: Some(player_id(victim)),
+        weapon: Some("ak47".to_string()),
+        extra: serde_json::json!({
+            "assister": assister.and_then(|i| player_id(i).steam_id),
+            "assister_side": assister_side,
+            "victim_side": victim_side,
+        }),
+        ..DemoEvent::default()
+    };
+
+    // Valid opponent assister (player 1 on team 0 assists player 0 killing player 6 on team 1).
+    let valid = g
+        .read_kill(
+            &make_event(0, 6, Some(1), Some("terrorist"), Some("counter-terrorist")),
+            &g.rounds[0],
+            &store,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(valid.assister, Some(1));
+
+    // Victim recorded as assister: filtered out.
+    let self_victim = g
+        .read_kill(
+            &make_event(
+                0,
+                6,
+                Some(6),
+                Some("counter-terrorist"),
+                Some("counter-terrorist"),
+            ),
+            &g.rounds[0],
+            &store,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(self_victim.assister, None);
+
+    // Attacker recorded as assister: filtered out.
+    let self_attacker = g
+        .read_kill(
+            &make_event(0, 6, Some(0), Some("terrorist"), Some("counter-terrorist")),
+            &g.rounds[0],
+            &store,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(self_attacker.assister, None);
+
+    // Teammate of victim recorded as assister (same team in ReviewMatch): filtered out.
+    let same_team = g
+        .read_kill(
+            &make_event(0, 6, Some(7), None, None),
+            &g.rounds[0],
+            &store,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(same_team.assister, None);
+
+    // Event side tags mark assister and victim as same side: filtered out even if team differs.
+    let same_side = g
+        .read_kill(
+            &make_event(
+                0,
+                6,
+                Some(1),
+                Some("counter-terrorist"),
+                Some("counter-terrorist"),
+            ),
+            &g.rounds[0],
+            &store,
+            &[],
+        )
+        .unwrap();
+    assert_eq!(same_side.assister, None);
+
+    // assisted() also rejects attacker/victim self-assist even if injected directly.
+    let mut bad_kill = kill(10.0, 0, 6);
+    bad_kill.assister = Some(0);
+    assert!(!g.assisted(&bad_kill, 0));
+    bad_kill.assister = Some(6);
+    assert!(!g.assisted(&bad_kill, 6));
+    bad_kill.assister = Some(7);
+    assert!(!g.assisted(&bad_kill, 7));
+    bad_kill.assister = Some(1);
+    assert!(g.assisted(&bad_kill, 1));
+}
+
+#[test]
 fn every_number_in_the_table_leads_to_as_many_moments() {
     let kills = vec![
         kill(10.0, 6, 1),

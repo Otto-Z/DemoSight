@@ -9,5 +9,8 @@ rust-version.workspace = true
 demosight-domain = { path = "../demosight-domain" }
 demosight-demo = { path = "../demosight-demo" }
 
+[dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true

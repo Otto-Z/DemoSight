@@ -1118,6 +1118,7 @@ version = "0.1.0"
 dependencies = [
  "demosight-demo",
  "demosight-domain",
+ "serde_json",
 ]
 
 [[package]]
