@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 pub const HUD_SETTINGS_VERSION: u32 = 1;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudSettings {
@@ -26,6 +30,8 @@ pub struct HudSettings {
     pub scoreboard_enabled: bool,
     pub minimap_enabled: bool,
     pub crosshair_enabled: bool,
+    #[serde(default = "default_true")]
+    pub sniper_move_blur: bool,
 }
 
 impl Default for HudSettings {
@@ -49,6 +55,7 @@ impl Default for HudSettings {
             scoreboard_enabled: true,
             minimap_enabled: true,
             crosshair_enabled: true,
+            sniper_move_blur: true,
         }
     }
 }
@@ -144,7 +151,11 @@ mod tests {
         assert!(s.bottom_enabled && s.bottom_health && s.bottom_ammo);
         assert!(s.top_enabled && s.top_score && s.top_bomb);
         assert!(
-            s.kill_feed_enabled && s.scoreboard_enabled && s.minimap_enabled && s.crosshair_enabled
+            s.kill_feed_enabled
+                && s.scoreboard_enabled
+                && s.minimap_enabled
+                && s.crosshair_enabled
+                && s.sniper_move_blur
         );
     }
 
@@ -168,7 +179,7 @@ mod tests {
     #[test]
     fn every_hud_boolean_can_be_disabled_independently_and_parent_preserves_children() {
         type HudFlag = fn(&mut HudSettings) -> &mut bool;
-        let flags: [(&str, HudFlag); 17] = [
+        let flags: [(&str, HudFlag); 18] = [
             ("bottom_enabled", |s| &mut s.bottom_enabled),
             ("bottom_health", |s| &mut s.bottom_health),
             ("bottom_armor", |s| &mut s.bottom_armor),
@@ -186,6 +197,7 @@ mod tests {
             ("scoreboard_enabled", |s| &mut s.scoreboard_enabled),
             ("minimap_enabled", |s| &mut s.minimap_enabled),
             ("crosshair_enabled", |s| &mut s.crosshair_enabled),
+            ("sniper_move_blur", |s| &mut s.sniper_move_blur),
         ];
         for (name, setter) in flags {
             let mut s = HudSettings::default();
@@ -237,6 +249,17 @@ mod tests {
         let (loaded, diag) = load_hud_settings_from(&path);
         assert!(diag.is_none());
         assert_eq!(loaded, HudSettings::default());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn old_json_without_sniper_move_blur_defaults_to_true() {
+        let path = temp_path("old-no-blur");
+        std::fs::write(&path, "{\"schema_version\":1,\"crosshair_enabled\":false}").unwrap();
+        let (loaded, diag) = load_hud_settings_from(&path);
+        assert!(diag.is_none());
+        assert!(!loaded.crosshair_enabled);
+        assert!(loaded.sniper_move_blur);
         let _ = std::fs::remove_file(path);
     }
 }

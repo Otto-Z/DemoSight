@@ -8,6 +8,7 @@
 use demosight_domain::{CrosshairSpec, WeaponCategory, classify_weapon, is_ironsight_weapon};
 use demosight_render3d::scope::{
     DEFAULT_SCOPE_DOT_COLOR, DEFAULT_SCOPE_DOT_DIAMETER, ScopedSight, SightOverlay, SniperScope,
+    sniper_blur_for_speed,
 };
 use eframe::egui;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape};
@@ -68,9 +69,30 @@ fn rgba(color: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3])
 }
 
-/// Paint `sight` onto a picture occupying `picture` (in egui points) with its aim at `aim`.
-/// The overlay is clipped to the picture.
+/// Effective sniper movement blur (`0.0..=1.0`) shared by the review screen and clip export.
+pub fn sniper_blur(enabled: bool, speed_xy: f32) -> f32 {
+    if enabled {
+        sniper_blur_for_speed(speed_xy)
+    } else {
+        0.0
+    }
+}
+
+/// Paint `sight` onto a picture occupying `picture` (in egui points) with its aim at `aim`
+/// and no movement blur. The overlay is clipped to the picture.
 pub fn paint_sight(painter: &Painter, picture: Rect, aim: Pos2, sight: ScopedSight) {
+    paint_sight_with_blur(painter, picture, aim, sight, 0.0);
+}
+
+/// Paint `sight` onto a picture occupying `picture` (in egui points) with its aim at `aim`
+/// and sniper movement blur `blur` (`0.0..=1.0`). The overlay is clipped to the picture.
+pub fn paint_sight_with_blur(
+    painter: &Painter,
+    picture: Rect,
+    aim: Pos2,
+    sight: ScopedSight,
+    blur: f32,
+) {
     let ppp = painter.pixels_per_point();
     if !(ppp > 0.0 && ppp.is_finite()) || picture.width() <= 0.0 || picture.height() <= 0.0 {
         return;
@@ -83,7 +105,7 @@ pub fn paint_sight(painter: &Painter, picture: Rect, aim: Pos2, sight: ScopedSig
     let width_px = picture.width() * ppp;
     let height_px = picture.height() * ppp;
     let center_px = [aim.x * ppp - origin[0], aim.y * ppp - origin[1]];
-    let Some(overlay) = sight.overlay(center_px, height_px) else {
+    let Some(overlay) = sight.overlay_with_blur(center_px, height_px, blur) else {
         return;
     };
     let painter = painter.with_clip_rect(picture);
@@ -93,10 +115,20 @@ pub fn paint_sight(painter: &Painter, picture: Rect, aim: Pos2, sight: ScopedSig
     match overlay {
         SightOverlay::Sniper(scope) => {
             paint_sniper_mask(&painter, &scope, width_px, height_px, &to_points);
+            for (rect, alpha) in scope.blur_layers(width_px, height_px) {
+                let min = to_points([rect[0], rect[1]]);
+                let max = to_points([rect[2], rect[3]]);
+                painter.rect_filled(
+                    Rect::from_min_max(min, max),
+                    0.0,
+                    Color32::from_black_alpha(alpha),
+                );
+            }
+            let core_color = Color32::from_black_alpha(scope.core_reticle_alpha());
             for rect in scope.reticle_rects(width_px, height_px) {
                 let min = to_points([rect[0], rect[1]]);
                 let max = to_points([rect[2], rect[3]]);
-                painter.rect_filled(Rect::from_min_max(min, max), 0.0, Color32::BLACK);
+                painter.rect_filled(Rect::from_min_max(min, max), 0.0, core_color);
             }
         }
         SightOverlay::Dot(dot) => {
@@ -594,5 +626,55 @@ mod tests {
             dot.rect,
             Rect::from_min_max(Pos2::new(958.0, 538.0), Pos2::new(961.0, 541.0))
         );
+    }
+
+    #[test]
+    fn sniper_blur_zero_keeps_two_solid_bars_and_nonzero_adds_soft_layers() {
+        let picture = Rect::from_min_size(Pos2::ZERO, vec2(1920.0, 1080.0));
+        let aim = Pos2::new(960.0, 540.0);
+
+        let (_out_sharp, sharp_shapes) = run_paint(1.0, picture, |painter, picture| {
+            paint_sight_with_blur(painter, picture, aim, ScopedSight::Sniper, 0.0);
+        });
+        let sharp_rects: Vec<&egui::epaint::RectShape> = sharp_shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sharp_rects.len(), 2);
+        assert!(sharp_rects.iter().all(|rect| rect.fill == Color32::BLACK));
+        assert!((sharp_rects[0].rect.height() - 2.0).abs() < 0.01);
+        assert!((sharp_rects[1].rect.width() - 2.0).abs() < 0.01);
+
+        let (_out_blur, blur_shapes) = run_paint(1.0, picture, |painter, picture| {
+            paint_sight_with_blur(painter, picture, aim, ScopedSight::Sniper, 0.75);
+        });
+        let blur_rects: Vec<&egui::epaint::RectShape> = blur_shapes
+            .iter()
+            .filter_map(|shape| match shape {
+                egui::Shape::Rect(rect) => Some(rect),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(blur_rects.len(), 8, "6 semi-transparent blur + 2 core bars");
+        assert!(
+            blur_rects[..6]
+                .iter()
+                .all(|rect| rect.fill.a() > 0 && rect.fill.a() < 255)
+        );
+        assert!(
+            blur_rects[6..]
+                .iter()
+                .all(|rect| rect.fill.a() > blur_rects[4].fill.a() && rect.fill.a() < 255)
+        );
+        // Core bar stays 2px wide; outer blur bar is wider.
+        assert!((blur_rects[6].rect.height() - 2.0).abs() < 0.01);
+        assert!(blur_rects[0].rect.height() > blur_rects[6].rect.height());
+
+        assert_eq!(sniper_blur(false, 250.0), 0.0);
+        assert_eq!(sniper_blur(true, 30.0), 0.0);
+        assert_eq!(sniper_blur(true, 250.0), 1.0);
     }
 }

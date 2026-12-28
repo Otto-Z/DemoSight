@@ -839,6 +839,8 @@ struct OverlayFacts {
     first_person: bool,
     alive: bool,
     scoped: bool,
+    player_speed_xy: f32,
+    sniper_move_blur: bool,
     flash: f32,
     speed: f64,
     teams: HashMap<String, Team>,
@@ -854,6 +856,10 @@ impl OverlayFacts {
             ..HudSettings::default()
         };
         let tick = player.clock.exact_tick().get();
+        let player_speed_xy = document
+            .tick_store()
+            .velocity_at(&segment.player, tick)
+            .map_or(0.0, |v| v[0].hypot(v[1]));
         let watched = player
             .current_players
             .iter()
@@ -864,6 +870,8 @@ impl OverlayFacts {
             first_person: segment.camera == ClipCamera::FirstPerson,
             alive: watched.is_some_and(|snapshot| snapshot.alive),
             scoped: watched.is_some_and(|snapshot| snapshot.is_scoped),
+            player_speed_xy,
+            sniper_move_blur: player.hud_settings.sniper_move_blur,
             flash: player.flash_overlay_alpha,
             speed: segment.speed,
             teams: player
@@ -881,6 +889,8 @@ impl OverlayFacts {
             first_person: self.first_person,
             alive: self.alive,
             scoped: self.scoped,
+            player_speed_xy: self.player_speed_xy,
+            sniper_move_blur: self.sniper_move_blur,
             flash: self.flash,
             speed: self.speed,
             team_of: &|name| self.teams.get(name).copied().unwrap_or(Team::Unknown),
