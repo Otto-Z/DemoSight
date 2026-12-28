@@ -81,6 +81,7 @@ pub(super) enum Picked {
     Notes(PathBuf),
     Export(PathBuf),
     Video(PathBuf),
+    VideoFolder(PathBuf),
 }
 
 /// A file dialog that is open in a thread of its own.
@@ -505,6 +506,7 @@ impl DemoSightApp {
             Some(Picked::Notes(path)) => self.import_notes(&path),
             Some(Picked::Export(path)) => self.export_notes(&path),
             Some(Picked::Video(path)) => self.start_clip(path),
+            Some(Picked::VideoFolder(path)) => self.start_clip_batch(path),
             None => {}
         }
     }

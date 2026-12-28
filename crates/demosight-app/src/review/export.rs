@@ -9,7 +9,8 @@ use super::paint::{Canvas, put, radius};
 use super::theme::{self, Line, text, white};
 use crate::app::DemoSightApp;
 use crate::clip_export::{
-    ClipExportError, ClipExportJob, ClipProgress, ClipRequest, ClipSource, moments_of,
+    ClipBatchExportJob, ClipBatchSummary, ClipExportError, ClipExportJob, ClipProgress,
+    ClipRequest, ClipSource, moments_of,
 };
 use demosight_clip::moments::Timing;
 use demosight_clip::{ClipCamera, ClipPlan, ClipSegment, ClipSummary, VideoQuality};
@@ -19,7 +20,7 @@ use demosight_platform::dialogs::{self, FileKind};
 use demosight_review::data::{Kill, KillRef, Metric, ReviewMatch, StatMoment};
 use eframe::egui;
 use egui::{Align2, Color32, Rect, Stroke, pos2, vec2};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FPS: u32 = 60;
@@ -37,7 +38,17 @@ enum Content {
     Death(KillRef),
     RoundKills { player: usize, round: usize },
     MatchKills { player: usize },
+    MatchKillFiles { player: usize },
     FromHere { player: usize, tick: i32 },
+}
+
+/// One segment of a multi-file kill export.
+#[derive(Debug, Clone)]
+pub struct SegmentOrder {
+    pub round_number: i32,
+    pub kill_count: usize,
+    pub file_name: String,
+    pub plan: ClipPlan,
 }
 
 /// One line of the list to choose from.
@@ -46,6 +57,7 @@ struct Offer {
     about: String,
     file_name: String,
     plan: Result<ClipPlan, String>,
+    batch: Option<Vec<SegmentOrder>>,
 }
 
 struct Form {
@@ -53,15 +65,31 @@ struct Form {
     chosen: usize,
 }
 
-/// An export that only misses the name of its file.
-struct Order {
-    source: ClipSource,
-    request: ClipRequest,
+/// An export that only misses the name of its file (or folder for batch exports).
+enum Order {
+    Single {
+        source: ClipSource,
+        request: ClipRequest,
+    },
+    Batch {
+        source: ClipSource,
+        segments: Vec<SegmentOrder>,
+        size: [u32; 2],
+        max_bytes: Option<u64>,
+        overlay: bool,
+        sound: bool,
+    },
 }
 
-struct Running {
-    job: ClipExportJob,
-    name: String,
+enum Running {
+    Single { job: ClipExportJob, name: String },
+    Batch { job: ClipBatchExportJob },
+}
+
+#[derive(Debug, Clone)]
+enum Outcome {
+    Single(ClipSummary),
+    Batch(ClipBatchSummary),
 }
 
 struct Style {
@@ -89,14 +117,18 @@ pub struct Export {
     style: Style,
     order: Option<Order>,
     running: Option<Running>,
-    outcome: Option<Result<ClipSummary, String>>,
+    outcome: Option<Result<Outcome, String>>,
 }
 
 impl Export {
     /// How much of a running export is done.
     pub fn done(&self) -> Option<f32> {
         let running = self.running.as_ref()?;
-        Some(match running.job.progress() {
+        let step = match running {
+            Running::Single { job, .. } => job.progress(),
+            Running::Batch { job } => job.progress().step,
+        };
+        Some(match step {
             ClipProgress::Preparing => 0.0,
             ClipProgress::Rendering { done, total } => done as f32 / total.max(1) as f32,
             ClipProgress::Finishing => 1.0,
@@ -160,6 +192,7 @@ impl DemoSightApp {
         }
         if kills(None) {
             contents.push(Content::MatchKills { player });
+            contents.push(Content::MatchKillFiles { player });
         }
         let tick = self.clock.exact_tick().get();
         if self.review.replay.is_none() && tick < on_screen.end {
@@ -178,17 +211,33 @@ impl DemoSightApp {
         (!offers.is_empty()).then_some(Form { offers, chosen })
     }
 
-    /// Ask where to put the file. The export starts when that is answered.
+    /// Ask where to put the file (or folder for a batch export). The export starts when that is
+    /// answered.
     pub fn order_clip(&mut self) {
+        let is_batch = self
+            .review
+            .export
+            .form
+            .as_ref()
+            .and_then(|form| form.offers.get(form.chosen))
+            .is_some_and(|offer| offer.batch.is_some());
         let Some(name) = self.prepare_clip() else {
             return;
         };
-        self.ask(move || {
-            dialogs::choose_new_file("导出视频", FileKind::Video, &name).map(Picked::Video)
-        });
+        if is_batch {
+            self.ask(move || {
+                dialogs::choose_save_folder("选择保存分段视频的文件夹", &name)
+                    .map(Picked::VideoFolder)
+            });
+        } else {
+            self.ask(move || {
+                dialogs::choose_new_file("导出视频", FileKind::Video, &name).map(Picked::Video)
+            });
+        }
     }
 
-    /// Keep what is chosen now for [`Self::start_clip`]. Returns a name for the file.
+    /// Keep what is chosen now for [`Self::start_clip`] / [`Self::start_clip_batch`].
+    /// Returns a suggested file name.
     pub fn prepare_clip(&mut self) -> Option<String> {
         let Some(source) = ClipSource::from_player(self) else {
             self.review.say("3D 地图还没加载完，稍等一下再导出");
@@ -197,18 +246,37 @@ impl DemoSightApp {
         let export = &mut self.review.export;
         let form = export.form.as_ref()?;
         let offer = form.offers.get(form.chosen)?;
-        let plan = offer.plan.clone().ok()?;
         let height = export.style.height;
+        let size = [height * 16 / 9, height];
+        let max_bytes = export.style.small_file.then_some(SMALL_FILE_BYTES);
+        let overlay = export.style.overlay;
+        let sound = export.style.sound;
+        if let Some(segments) = &offer.batch {
+            let name = segments
+                .first()
+                .map(|seg| seg.file_name.clone())
+                .unwrap_or_else(|| offer.file_name.clone());
+            export.order = Some(Order::Batch {
+                source,
+                segments: segments.clone(),
+                size,
+                max_bytes,
+                overlay,
+                sound,
+            });
+            return Some(name);
+        }
+        let plan = offer.plan.clone().ok()?;
         let name = offer.file_name.clone();
-        export.order = Some(Order {
+        export.order = Some(Order::Single {
             source,
             request: ClipRequest {
                 plan,
-                size: [height * 16 / 9, height],
+                size,
                 quality: VideoQuality::Good,
-                max_bytes: export.style.small_file.then_some(SMALL_FILE_BYTES),
-                overlay: export.style.overlay,
-                sound: export.style.sound,
+                max_bytes,
+                overlay,
+                sound,
                 output: PathBuf::new(),
             },
         });
@@ -217,7 +285,7 @@ impl DemoSightApp {
 
     pub fn start_clip(&mut self, output: PathBuf) {
         let export = &mut self.review.export;
-        let Some(Order {
+        let Some(Order::Single {
             source,
             mut request,
         }) = export.order.take()
@@ -229,7 +297,39 @@ impl DemoSightApp {
         request.output = output;
         export.outcome = None;
         match ClipExportJob::start(source, request) {
-            Ok(job) => export.running = Some(Running { job, name }),
+            Ok(job) => export.running = Some(Running::Single { job, name }),
+            Err(error) => export.outcome = Some(Err(error.to_string())),
+        }
+    }
+
+    pub fn start_clip_batch(&mut self, dir: PathBuf) {
+        let export = &mut self.review.export;
+        let Some(Order::Batch {
+            source,
+            segments,
+            size,
+            max_bytes,
+            overlay,
+            sound,
+        }) = export.order.take()
+        else {
+            return;
+        };
+        let requests: Vec<ClipRequest> = segments
+            .into_iter()
+            .map(|seg| ClipRequest {
+                plan: seg.plan,
+                size,
+                quality: VideoQuality::Good,
+                max_bytes,
+                overlay,
+                sound,
+                output: unique_output_path(&dir, &seg.file_name),
+            })
+            .collect();
+        export.outcome = None;
+        match ClipBatchExportJob::start(source, dir, requests) {
+            Ok(job) => export.running = Some(Running::Batch { job }),
             Err(error) => export.outcome = Some(Err(error.to_string())),
         }
     }
@@ -241,21 +341,46 @@ impl DemoSightApp {
             return;
         };
         ctx.request_repaint_after(Duration::from_millis(100));
-        let Some(outcome) = running.job.finished() else {
-            return;
-        };
-        let words = match &outcome {
-            Ok(_) => format!("视频已存好：{}", running.name),
-            Err(ClipExportError::Cancelled) => "已取消导出".to_string(),
-            Err(error) => format!("视频没有导出：{error}"),
-        };
-        export.running = None;
-        export.outcome = match outcome {
-            Err(ClipExportError::Cancelled) => None,
-            outcome => Some(outcome.map_err(|error| error.to_string())),
-        };
-        if !export.open {
-            self.review.say(words);
+        match running {
+            Running::Single { job, name } => {
+                let Some(outcome) = job.finished() else {
+                    return;
+                };
+                let words = match &outcome {
+                    Ok(_) => format!("视频已存好：{name}"),
+                    Err(ClipExportError::Cancelled) => "已取消导出".to_string(),
+                    Err(error) => format!("视频没有导出：{error}"),
+                };
+                export.running = None;
+                export.outcome = match outcome {
+                    Err(ClipExportError::Cancelled) => None,
+                    outcome => Some(outcome.map(Outcome::Single).map_err(|e| e.to_string())),
+                };
+                if !export.open {
+                    self.review.say(words);
+                }
+            }
+            Running::Batch { job } => {
+                let Some(outcome) = job.finished() else {
+                    return;
+                };
+                let words = match &outcome {
+                    Ok(summary) if summary.cancelled => {
+                        format!("已取消，保留 {} 个视频", summary.files.len())
+                    }
+                    Ok(summary) => format!("已存好 {} 个视频", summary.files.len()),
+                    Err(ClipExportError::Cancelled) => "已取消导出".to_string(),
+                    Err(error) => format!("视频没有导出：{error}"),
+                };
+                export.running = None;
+                export.outcome = match outcome {
+                    Err(ClipExportError::Cancelled) => None,
+                    outcome => Some(outcome.map(Outcome::Batch).map_err(|e| e.to_string())),
+                };
+                if !export.open {
+                    self.review.say(words);
+                }
+            }
         }
     }
 
@@ -334,19 +459,25 @@ impl DemoSightApp {
         let Some(offer) = form.offers.get(form.chosen) else {
             return;
         };
-        let (words, color) = match &offer.plan {
-            Ok(plan) => (
+        let (words, color) = match (&offer.plan, &offer.batch) {
+            (Ok(plan), Some(orders)) => (
+                format!("共 {} 段，总长 {}", orders.len(), length(plan.seconds())),
+                theme::second(),
+            ),
+            (Ok(plan), None) => (
                 format!("片段长 {}", length(plan.seconds())),
                 theme::second(),
             ),
-            Err(why) => (why.clone(), theme::RED_TEXT),
+            (Err(why), _) => (why.clone(), theme::RED_TEXT),
         };
         let middle = foot + 18.0;
         let line = Line::new(&words, text(13.5, color)).within(inner.width() - 150.0);
         let at = pos2(inner.left(), middle);
         put(c.painter(), at, Align2::LEFT_CENTER, line);
         let button = Rect::from_min_max(pos2(inner.right() - 132.0, foot), inner.right_bottom());
-        let ready = offer.plan.is_ok() && self.review.asking.is_none();
+        let ready = offer.plan.is_ok()
+            && offer.batch.as_ref().is_none_or(|b| !b.is_empty())
+            && self.review.asking.is_none();
         let label = if self.review.asking.is_some() {
             "正在选位置…"
         } else {
@@ -370,17 +501,34 @@ impl DemoSightApp {
         let (Some(done), Some(running)) = (export.done(), &export.running) else {
             return false;
         };
-        let words = match running.job.progress() {
-            ClipProgress::Preparing => "正在准备".to_string(),
-            ClipProgress::Rendering { .. } => format!("{:.0}%", done * 100.0),
-            ClipProgress::Finishing => "正在写入文件".to_string(),
+        let (words, detail) = match running {
+            Running::Single { job, name } => {
+                let words = match job.progress() {
+                    ClipProgress::Preparing => "正在准备".to_string(),
+                    ClipProgress::Rendering { .. } => format!("{:.0}%", done * 100.0),
+                    ClipProgress::Finishing => "正在写入文件".to_string(),
+                };
+                (words, name.clone())
+            }
+            Running::Batch { job } => {
+                let progress = job.progress();
+                let words = format!("第 {} 段，共 {} 段", progress.current, progress.total);
+                let detail = match progress.step {
+                    ClipProgress::Preparing => format!("{}（正在准备）", progress.file_name),
+                    ClipProgress::Rendering { .. } => {
+                        format!("{}（{:.0}%）", progress.file_name, done * 100.0)
+                    }
+                    ClipProgress::Finishing => format!("{}（正在写入文件）", progress.file_name),
+                };
+                (words, detail)
+            }
         };
         draw_result(
             c,
             inner,
             &words,
             theme::TEXT,
-            &[&running.name, "导出在后面进行，可以先接着看"],
+            &[&detail, "导出在后面进行，可以先接着看"],
         );
         let track = Rect::from_min_size(inner.min + vec2(0.0, 104.0), vec2(inner.width(), 3.0));
         c.painter().rect_filled(track, radius(1.5), white(0.16));
@@ -388,7 +536,10 @@ impl DemoSightApp {
         c.painter().rect_filled(part, radius(1.5), theme::TEXT);
         let (first, second) = foot_buttons(inner, 84.0, 84.0);
         if c.quiet_button(second, "取消导出").clicked() {
-            running.job.cancel();
+            match running {
+                Running::Single { job, .. } => job.cancel(),
+                Running::Batch { job } => job.cancel(),
+            }
         }
         c.main_button(first, "继续看").clicked()
     }
@@ -403,7 +554,7 @@ impl DemoSightApp {
         let mut close = false;
         let mut failed = false;
         match outcome {
-            Ok(summary) => {
+            Ok(Outcome::Single(summary)) => {
                 let name = summary.path.file_name().unwrap_or_default();
                 let about = format!(
                     "{}，{}p，{:.1} MB",
@@ -416,6 +567,33 @@ impl DemoSightApp {
                 if c.main_button(first, "打开文件夹").clicked() {
                     close = true;
                     failed = dialogs::show_in_folder(&summary.path).is_err();
+                }
+                again = c.quiet_button(second, "再导出一段").clicked();
+            }
+            Ok(Outcome::Batch(summary)) => {
+                let heading = if summary.cancelled {
+                    format!("已取消，保留 {} 个视频", summary.files.len())
+                } else {
+                    format!("已存好 {} 个视频", summary.files.len())
+                };
+                let height = summary.files.first().map_or(1080, |f| f.size[1]);
+                let about = format!(
+                    "共 {}，{}p，{:.1} MB",
+                    length(summary.total_seconds()),
+                    height,
+                    summary.total_bytes() as f64 / 1e6
+                );
+                let folder = summary.dir.to_string_lossy();
+                let lines = [&*folder, &about];
+                draw_result(c, inner, &heading, theme::TEXT, &lines);
+                if c.main_button(first, "打开文件夹").clicked() {
+                    close = true;
+                    let target = summary
+                        .files
+                        .first()
+                        .map(|f| f.path.as_path())
+                        .unwrap_or(summary.dir.as_path());
+                    failed = dialogs::show_in_folder(target).is_err();
                 }
                 again = c.quiet_button(second, "再导出一段").clicked();
             }
@@ -449,7 +627,7 @@ impl Offer {
             (kills.len(), segments)
         };
         const AROUND_KILLS: &str = "每次击杀前 5 秒到后 2 秒";
-        let (title, about, segments) = match content {
+        let (title, about, segments, batch) = match content {
             Content::Death(at) => {
                 let kill = &game.rounds[at.round].kills[at.kill];
                 let title = format!("{} 第 {} 回合阵亡", name(kill.victim), number(at.round));
@@ -464,7 +642,7 @@ impl Offer {
                 let segments = event_of(game, document, kill)
                     .map(|event| moments.death_segments(event, true))
                     .unwrap_or_default();
-                (title, about, segments)
+                (title, about, segments, None)
             }
             Content::RoundKills { player, round } => {
                 let (count, segments) = kills(player, Some(round));
@@ -473,13 +651,20 @@ impl Offer {
                     name(player),
                     number(round)
                 );
-                (title, AROUND_KILLS.to_string(), segments)
+                (title, AROUND_KILLS.to_string(), segments, None)
             }
             Content::MatchKills { player } => {
                 let (count, segments) = kills(player, None);
                 let title = format!("{} 全场 {count} 次击杀", name(player));
                 let about = format!("{AROUND_KILLS}，挨得近的连成一段");
-                (title, about, segments)
+                (title, about, segments, None)
+            }
+            Content::MatchKillFiles { player } => {
+                let (count, segments) = kills(player, None);
+                let orders = kill_segment_orders(game, document, player, &segments);
+                let title = format!("{} 全场 {count} 次击杀（每段一个文件）", name(player));
+                let about = format!("共 {} 段，{AROUND_KILLS}，分别存成独立文件", orders.len());
+                (title, about, segments, Some(orders))
             }
             Content::FromHere { player, tick } => {
                 let round = &game.rounds[game.round_at(tick)];
@@ -499,7 +684,7 @@ impl Offer {
                     name(player),
                     round.number
                 );
-                (title, about, vec![segment])
+                (title, about, vec![segment], None)
             }
         };
         let file = match content {
@@ -515,8 +700,80 @@ impl Offer {
             title,
             about,
             plan: ClipPlan::new(segments, rate, FPS).map_err(|error| error.to_string()),
+            batch,
         }
     }
+}
+
+/// File name for one segment of a multi-file kill export, e.g. `03-R12-2kills.mp4`.
+pub fn segment_file_name(index: usize, round_number: i32, kills: usize) -> String {
+    let noun = if kills == 1 { "kill" } else { "kills" };
+    format!("{:02}-R{:02}-{kills}{noun}.mp4", index, round_number.max(0))
+}
+
+/// Returns `dir.join(file_name)` if unused, or appends `-2`, `-3`, ... before `.mp4` so existing
+/// files are never overwritten.
+pub fn unique_output_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = file_name.strip_suffix(".mp4").unwrap_or(file_name);
+    let mut n = 2usize;
+    loop {
+        let next = dir.join(format!("{stem}-{n}.mp4"));
+        if !next.exists() {
+            return next;
+        }
+        n += 1;
+    }
+}
+
+/// Build per-segment export plans with round numbers, kill counts, and sequential file names.
+pub fn kill_segment_orders(
+    game: &ReviewMatch,
+    document: &DemoDocument,
+    player: usize,
+    segments: &[ClipSegment],
+) -> Vec<SegmentOrder> {
+    let player_kills: Vec<(i32, i32)> = kills_of(game, player, None)
+        .into_iter()
+        .map(|kill| {
+            let round_idx = game.round_at(kill.tick);
+            (game.rounds[round_idx].number, kill.tick)
+        })
+        .collect();
+    let rate = f64::from(document.tick_store().tick_rate);
+    segments
+        .iter()
+        .enumerate()
+        .filter_map(|(i, segment)| {
+            let in_seg: Vec<(i32, i32)> = player_kills
+                .iter()
+                .copied()
+                .filter(|&(_, tick)| {
+                    let t = f64::from(tick);
+                    t >= segment.start_tick && t <= segment.end_tick
+                })
+                .collect();
+            let round_number = in_seg
+                .first()
+                .map(|(round, _)| *round)
+                .unwrap_or_else(|| game.rounds[game.round_at(segment.start_tick as i32)].number);
+            let kill_count = in_seg
+                .iter()
+                .filter(|(round, _)| *round == round_number)
+                .count()
+                .max(1);
+            let plan = ClipPlan::new(vec![segment.clone()], rate, FPS).ok()?;
+            Some(SegmentOrder {
+                round_number,
+                kill_count,
+                file_name: segment_file_name(i + 1, round_number, kill_count),
+                plan,
+            })
+        })
+        .collect()
 }
 
 fn kills_of(game: &ReviewMatch, player: usize, only: Option<usize>) -> Vec<&Kill> {
@@ -695,5 +952,28 @@ mod tests {
         assert_eq!(length(18.6), "19 秒");
         assert_eq!(length(59.7), "1 分 00 秒");
         assert_eq!(length(161.0), "2 分 41 秒");
+    }
+
+    #[test]
+    fn segment_file_names_include_index_round_and_kill_count() {
+        assert_eq!(segment_file_name(1, 3, 1), "01-R03-1kill.mp4");
+        assert_eq!(segment_file_name(3, 12, 2), "03-R12-2kills.mp4");
+        assert_eq!(segment_file_name(11, 24, 5), "11-R24-5kills.mp4");
+    }
+
+    #[test]
+    fn unique_output_path_never_overwrites_existing_files() {
+        let dir = std::env::temp_dir().join(format!("demosight-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = unique_output_path(&dir, "01-R03-1kill.mp4");
+        assert_eq!(first, dir.join("01-R03-1kill.mp4"));
+        std::fs::write(&first, b"a").unwrap();
+        let second = unique_output_path(&dir, "01-R03-1kill.mp4");
+        assert_eq!(second, dir.join("01-R03-1kill-2.mp4"));
+        std::fs::write(&second, b"b").unwrap();
+        let third = unique_output_path(&dir, "01-R03-1kill.mp4");
+        assert_eq!(third, dir.join("01-R03-1kill-3.mp4"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
