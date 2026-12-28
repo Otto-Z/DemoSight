@@ -39,6 +39,7 @@ enum Content {
     RoundKills { player: usize, round: usize },
     MatchKills { player: usize },
     MatchKillFiles { player: usize },
+    MatchMultiKillFiles { player: usize },
     FromHere { player: usize, tick: i32 },
 }
 
@@ -193,6 +194,18 @@ impl DemoSightApp {
         if kills(None) {
             contents.push(Content::MatchKills { player });
             contents.push(Content::MatchKillFiles { player });
+            let moments = moments_of(&demo.doc);
+            let player_kills: Vec<&DemoEvent> = kills_of(&game, player, None)
+                .into_iter()
+                .filter_map(|kill| event_of(&game, &demo.doc, kill))
+                .collect();
+            let segments =
+                moments.kill_segments(&game.players[player].id, &player_kills, Timing::KILL);
+            let multikill_orders =
+                filter_multikill_orders(kill_segment_orders(&game, &demo.doc, player, &segments));
+            if !multikill_orders.is_empty() {
+                contents.push(Content::MatchMultiKillFiles { player });
+            }
         }
         let tick = self.clock.exact_tick().get();
         if self.review.replay.is_none() && tick < on_screen.end {
@@ -666,6 +679,26 @@ impl Offer {
                 let about = format!("共 {} 段，{AROUND_KILLS}，分别存成独立文件", orders.len());
                 (title, about, segments, Some(orders))
             }
+            Content::MatchMultiKillFiles { player } => {
+                let (_, all_segments) = kills(player, None);
+                let orders = filter_multikill_orders(kill_segment_orders(
+                    game,
+                    document,
+                    player,
+                    &all_segments,
+                ));
+                let segments: Vec<ClipSegment> = orders
+                    .iter()
+                    .flat_map(|order| order.plan.segments().iter().cloned())
+                    .collect();
+                let title = format!(
+                    "{} 全场多杀（{} 段，每段一个文件）",
+                    name(player),
+                    orders.len()
+                );
+                let about = format!("仅含 2 杀及以上，{AROUND_KILLS}，分别存成独立文件");
+                (title, about, segments, Some(orders))
+            }
             Content::FromHere { player, tick } => {
                 let round = &game.rounds[game.round_at(tick)];
                 let clock = round.clock(tick, game.tick_rate).text;
@@ -709,6 +742,21 @@ impl Offer {
 pub fn segment_file_name(index: usize, round_number: i32, kills: usize) -> String {
     let noun = if kills == 1 { "kill" } else { "kills" };
     format!("{:02}-R{:02}-{kills}{noun}.mp4", index, round_number.max(0))
+}
+
+/// Keep only multi-kill segments (`kill_count >= 2`) and renumber file names sequentially from
+/// `01`.
+pub fn filter_multikill_orders(orders: Vec<SegmentOrder>) -> Vec<SegmentOrder> {
+    orders
+        .into_iter()
+        .filter(|order| order.kill_count >= 2)
+        .enumerate()
+        .map(|(new_index, mut order)| {
+            order.file_name =
+                segment_file_name(new_index + 1, order.round_number, order.kill_count);
+            order
+        })
+        .collect()
 }
 
 /// Returns `dir.join(file_name)` if unused, or appends `-2`, `-3`, ... before `.mp4` so existing
@@ -975,5 +1023,65 @@ mod tests {
         let third = unique_output_path(&dir, "01-R03-1kill.mp4");
         assert_eq!(third, dir.join("01-R03-1kill-3.mp4"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_segment_order(index: usize, round_number: i32, kill_count: usize) -> SegmentOrder {
+        let start_tick = (index as f64) * 1000.0;
+        let plan = ClipPlan::new(
+            vec![ClipSegment {
+                player: demosight_domain::PlayerId::canonical(None, Some(1)),
+                camera: ClipCamera::FirstPerson,
+                start_tick,
+                end_tick: start_tick + 448.0,
+                speed: 1.0,
+            }],
+            64.0,
+            FPS,
+        )
+        .unwrap();
+        SegmentOrder {
+            round_number,
+            kill_count,
+            file_name: segment_file_name(index, round_number, kill_count),
+            plan,
+        }
+    }
+
+    #[test]
+    fn filter_multikill_orders_keeps_2k_plus_and_renumbers_from_01() {
+        let input = vec![
+            test_segment_order(1, 1, 1),
+            test_segment_order(2, 3, 2),
+            test_segment_order(3, 4, 1),
+            test_segment_order(4, 7, 3),
+            test_segment_order(5, 9, 4),
+            test_segment_order(6, 12, 1),
+            test_segment_order(7, 15, 5),
+        ];
+        let got = filter_multikill_orders(input);
+        let summary: Vec<(i32, usize, String)> = got
+            .into_iter()
+            .map(|o| (o.round_number, o.kill_count, o.file_name))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (3, 2, "01-R03-2kills.mp4".to_string()),
+                (7, 3, "02-R07-3kills.mp4".to_string()),
+                (9, 4, "03-R09-4kills.mp4".to_string()),
+                (15, 5, "04-R15-5kills.mp4".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn filter_multikill_orders_returns_empty_when_only_1k() {
+        let input = vec![
+            test_segment_order(1, 2, 1),
+            test_segment_order(2, 5, 1),
+            test_segment_order(3, 8, 1),
+        ];
+        let got = filter_multikill_orders(input);
+        assert!(got.is_empty());
     }
 }

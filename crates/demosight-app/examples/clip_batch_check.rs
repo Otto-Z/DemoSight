@@ -9,11 +9,15 @@
 //! 3. Re-runs into the same directory and verifies `-2.mp4` overwrite protection.
 //! 4. Runs a mid-batch cancel test (cancels during segment 2) and verifies segment 1 is kept and
 //!    segment 2 leaves no partial file.
+//! 5. Verifies `filter_multikill_orders` keeps only 2K+ segments renumbered from `01` and exports
+//!    the multi-kill subset into `<out_dir>\multikill`.
 
 use demosight_app::clip_export::{
     ClipBatchExportJob, ClipExportError, ClipRequest, ClipSession, ClipSource, moments_of,
 };
-use demosight_app::review::export::{kill_segment_orders, unique_output_path};
+use demosight_app::review::export::{
+    filter_multikill_orders, kill_segment_orders, segment_file_name, unique_output_path,
+};
 use demosight_clip::VideoQuality;
 use demosight_clip::moments::Timing;
 use demosight_review::data::{Metric, ReviewMatch};
@@ -170,6 +174,93 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Err("cancelled before segment 1 finished".into());
         }
         Err(other) => return Err(other.into()),
+    }
+
+    // 4. Verify `filter_multikill_orders` and export multi-kill subset into <out_dir>\multikill.
+    let mut mk_candidate: Option<(usize, usize, Vec<_>)> = None;
+    let mut all_checked = 0usize;
+    let mut total_1k_dropped = 0usize;
+    for idx in 0..game.players.len() {
+        let pid = &game.players[idx].id;
+        let pkills = moments.kills_by(pid);
+        if pkills.is_empty() {
+            continue;
+        }
+        let psegs = moments.kill_segments(pid, &pkills, Timing::KILL);
+        let all_orders = kill_segment_orders(&game, document, idx, &psegs);
+        let total_orders = all_orders.len();
+        let expected_mk = all_orders.iter().filter(|o| o.kill_count >= 2).count();
+        let filtered = filter_multikill_orders(all_orders);
+        assert_eq!(
+            filtered.len(),
+            expected_mk,
+            "filter_multikill_orders count mismatch for player {idx}"
+        );
+        for (i, order) in filtered.iter().enumerate() {
+            assert!(order.kill_count >= 2, "expected kill_count >= 2");
+            assert_eq!(
+                order.file_name,
+                segment_file_name(i + 1, order.round_number, order.kill_count),
+                "expected sequential numbering from 01"
+            );
+        }
+        all_checked += 1;
+        total_1k_dropped += total_orders - filtered.len();
+        if !filtered.is_empty() {
+            let replace = match &mk_candidate {
+                None => true,
+                Some((_, best_len, _)) => filtered.len() < *best_len,
+            };
+            if replace {
+                let len = filtered.len();
+                mk_candidate = Some((idx, len, filtered));
+            }
+        }
+    }
+    println!(
+        "filter_multikill_orders verified across {all_checked} players ({total_1k_dropped} 1K segments dropped)"
+    );
+    let (mk_player_idx, mk_count, mk_orders) =
+        mk_candidate.ok_or("no player with any 2K+ segment found in demo")?;
+    println!("multikill export player index {mk_player_idx} ({mk_count} segments)");
+    let mk_dir = out_dir.join("multikill");
+    let _ = std::fs::remove_dir_all(&mk_dir);
+    let mk_reqs: Vec<ClipRequest> = mk_orders
+        .iter()
+        .map(|order| ClipRequest {
+            plan: order.plan.clone(),
+            size: [1280, 720],
+            quality: VideoQuality::Good,
+            max_bytes: None,
+            overlay: true,
+            sound: true,
+            output: unique_output_path(&mk_dir, &order.file_name),
+        })
+        .collect();
+    let mk_started = Instant::now();
+    let mk_job = ClipBatchExportJob::start(source()?, mk_dir.clone(), mk_reqs)?;
+    let mk_summary = loop {
+        if let Some(outcome) = mk_job.finished() {
+            break outcome?;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    };
+    assert_eq!(mk_summary.files.len(), mk_count);
+    println!(
+        "multikill done in {:.1}s: {} files, {:.1}s total, {} bytes",
+        mk_started.elapsed().as_secs_f64(),
+        mk_summary.files.len(),
+        mk_summary.total_seconds(),
+        mk_summary.total_bytes()
+    );
+    for file in &mk_summary.files {
+        verify_mp4(&file.path)?;
+        println!(
+            "  OK {}  {} bytes  {:.2}s",
+            file.path.file_name().unwrap_or_default().to_string_lossy(),
+            file.bytes,
+            file.seconds
+        );
     }
     Ok(())
 }
