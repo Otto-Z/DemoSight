@@ -2,6 +2,7 @@
 
 use crate::Vertex;
 use demosight_assets::resource::{MapSceneSummary, SceneMesh};
+use std::sync::OnceLock;
 
 pub const CHUNK_SIZE: f32 = 1024.0;
 /// Default per-buffer byte cap matching `wgpu::Limits::default().max_buffer_size` (256 MiB).
@@ -514,6 +515,203 @@ pub fn scene_chunks(scene: &MapSceneSummary) -> Vec<MapChunk> {
     build_scene_geometry(&scene.static_meshes).chunks
 }
 
+const LINEAR_TO_SRGB_LEN: usize = 4096;
+
+#[inline]
+fn srgb_byte_to_linear_exact(value: u8) -> f32 {
+    let c = f32::from(value) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_byte_exact(linear: f32) -> u8 {
+    let linear = linear.clamp(0.0, 1.0);
+    let c = if linear <= 0.0031308 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+#[inline]
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| std::array::from_fn(|i| srgb_byte_to_linear_exact(i as u8)))
+}
+
+#[inline]
+fn linear_to_srgb_lut() -> &'static [u8; LINEAR_TO_SRGB_LEN] {
+    static LUT: OnceLock<[u8; LINEAR_TO_SRGB_LEN]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            linear_to_srgb_byte_exact(i as f32 / (LINEAR_TO_SRGB_LEN - 1) as f32)
+        })
+    })
+}
+
+#[inline]
+fn linear_to_srgb_fast(linear: f32, lut: &[u8; LINEAR_TO_SRGB_LEN]) -> u8 {
+    // Handle the linear toe directly so dark shadows stay exact down to sub-texel values.
+    if linear <= 0.0031308 {
+        (linear.max(0.0) * (12.92 * 255.0)).round() as u8
+    } else {
+        let idx = (linear.clamp(0.0, 1.0) * (LINEAR_TO_SRGB_LEN - 1) as f32 + 0.5) as usize;
+        lut[idx.min(LINEAR_TO_SRGB_LEN - 1)]
+    }
+}
+
+fn downsample_level_srgb(w: u32, h: u32, src: &[u8], nw: u32, nh: u32, dst: &mut [u8]) {
+    let to_linear = srgb_to_linear_lut();
+    let to_srgb = linear_to_srgb_lut();
+    let stride = (w as usize) * 4;
+    let dst_stride = (nw as usize) * 4;
+    let full_w = (w / 2) as usize;
+    let full_h = (h / 2) as usize;
+
+    for y in 0..full_h {
+        let r0 = &src[(y * 2) * stride..(y * 2 + 1) * stride];
+        let r1 = &src[(y * 2 + 1) * stride..(y * 2 + 2) * stride];
+        let out_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+
+        for x in 0..full_w {
+            let si = x * 8;
+            let di = x * 4;
+            let p00 = &r0[si..si + 4];
+            let p01 = &r0[si + 4..si + 8];
+            let p10 = &r1[si..si + 4];
+            let p11 = &r1[si + 4..si + 8];
+            for c in 0..3 {
+                let sum = to_linear[p00[c] as usize]
+                    + to_linear[p01[c] as usize]
+                    + to_linear[p10[c] as usize]
+                    + to_linear[p11[c] as usize];
+                out_row[di + c] = linear_to_srgb_fast(sum * 0.25, to_srgb);
+            }
+            let alpha =
+                u32::from(p00[3]) + u32::from(p01[3]) + u32::from(p10[3]) + u32::from(p11[3]);
+            out_row[di + 3] = (alpha >> 2) as u8;
+        }
+
+        if full_w < nw as usize {
+            let sx0 = (full_w as u32) * 2;
+            let sx1 = (sx0 + 1).min(w - 1) as usize;
+            let sx0 = sx0 as usize;
+            let i0 = sx0 * 4;
+            let i1 = sx1 * 4;
+            let di = full_w * 4;
+            for c in 0..3 {
+                let sum = to_linear[r0[i0 + c] as usize]
+                    + to_linear[r0[i1 + c] as usize]
+                    + to_linear[r1[i0 + c] as usize]
+                    + to_linear[r1[i1 + c] as usize];
+                out_row[di + c] = linear_to_srgb_fast(sum * 0.25, to_srgb);
+            }
+            let alpha = u32::from(r0[i0 + 3])
+                + u32::from(r0[i1 + 3])
+                + u32::from(r1[i0 + 3])
+                + u32::from(r1[i1 + 3]);
+            out_row[di + 3] = (alpha >> 2) as u8;
+        }
+    }
+
+    if full_h < nh as usize {
+        let sy0 = (full_h as u32) * 2;
+        let sy1 = (sy0 + 1).min(h - 1);
+        let r0 = &src[(sy0 as usize) * stride..(sy0 as usize + 1) * stride];
+        let r1 = &src[(sy1 as usize) * stride..(sy1 as usize + 1) * stride];
+        let out_row = &mut dst[full_h * dst_stride..(full_h + 1) * dst_stride];
+        for x in 0..nw {
+            let sx0 = (x * 2).min(w - 1) as usize;
+            let sx1 = (x * 2 + 1).min(w - 1) as usize;
+            let i0 = sx0 * 4;
+            let i1 = sx1 * 4;
+            let di = (x as usize) * 4;
+            for c in 0..3 {
+                let sum = to_linear[r0[i0 + c] as usize]
+                    + to_linear[r0[i1 + c] as usize]
+                    + to_linear[r1[i0 + c] as usize]
+                    + to_linear[r1[i1 + c] as usize];
+                out_row[di + c] = linear_to_srgb_fast(sum * 0.25, to_srgb);
+            }
+            let alpha = u32::from(r0[i0 + 3])
+                + u32::from(r0[i1 + 3])
+                + u32::from(r1[i0 + 3])
+                + u32::from(r1[i1 + 3]);
+            out_row[di + 3] = (alpha >> 2) as u8;
+        }
+    }
+}
+
+fn downsample_level_linear(w: u32, h: u32, src: &[u8], nw: u32, nh: u32, dst: &mut [u8]) {
+    let stride = (w as usize) * 4;
+    let dst_stride = (nw as usize) * 4;
+    let full_w = (w / 2) as usize;
+    let full_h = (h / 2) as usize;
+
+    for y in 0..full_h {
+        let r0 = &src[(y * 2) * stride..(y * 2 + 1) * stride];
+        let r1 = &src[(y * 2 + 1) * stride..(y * 2 + 2) * stride];
+        let out_row = &mut dst[y * dst_stride..(y + 1) * dst_stride];
+
+        for x in 0..full_w {
+            let si = x * 8;
+            let di = x * 4;
+            let p00 = &r0[si..si + 4];
+            let p01 = &r0[si + 4..si + 8];
+            let p10 = &r1[si..si + 4];
+            let p11 = &r1[si + 4..si + 8];
+            for c in 0..4 {
+                let sum =
+                    u32::from(p00[c]) + u32::from(p01[c]) + u32::from(p10[c]) + u32::from(p11[c]);
+                out_row[di + c] = (sum >> 2) as u8;
+            }
+        }
+
+        if full_w < nw as usize {
+            let sx0 = (full_w as u32) * 2;
+            let sx1 = (sx0 + 1).min(w - 1) as usize;
+            let sx0 = sx0 as usize;
+            let i0 = sx0 * 4;
+            let i1 = sx1 * 4;
+            let di = full_w * 4;
+            for c in 0..4 {
+                let sum = u32::from(r0[i0 + c])
+                    + u32::from(r0[i1 + c])
+                    + u32::from(r1[i0 + c])
+                    + u32::from(r1[i1 + c]);
+                out_row[di + c] = (sum >> 2) as u8;
+            }
+        }
+    }
+
+    if full_h < nh as usize {
+        let sy0 = (full_h as u32) * 2;
+        let sy1 = (sy0 + 1).min(h - 1);
+        let r0 = &src[(sy0 as usize) * stride..(sy0 as usize + 1) * stride];
+        let r1 = &src[(sy1 as usize) * stride..(sy1 as usize + 1) * stride];
+        let out_row = &mut dst[full_h * dst_stride..(full_h + 1) * dst_stride];
+        for x in 0..nw {
+            let sx0 = (x * 2).min(w - 1) as usize;
+            let sx1 = (x * 2 + 1).min(w - 1) as usize;
+            let i0 = sx0 * 4;
+            let i1 = sx1 * 4;
+            let di = (x as usize) * 4;
+            for c in 0..4 {
+                let sum = u32::from(r0[i0 + c])
+                    + u32::from(r0[i1 + c])
+                    + u32::from(r1[i0 + c])
+                    + u32::from(r1[i1 + c]);
+                out_row[di + c] = (sum >> 2) as u8;
+            }
+        }
+    }
+}
+
 /// Generate a complete RGBA8 mip chain using a 2x2 box filter. Each level is
 /// `(width, height, rgba)` with exact tightly-packed rows.
 ///
@@ -527,77 +725,34 @@ pub fn generate_mip_chain(
     rgba: &[u8],
     srgb_colour: bool,
 ) -> Vec<(u32, u32, Vec<u8>)> {
-    let mut out = Vec::new();
     if width == 0 || height == 0 || rgba.len() != (width as usize) * (height as usize) * 4 {
-        return out;
+        return Vec::new();
     }
-    // sRGB byte to linear light, and back. The forward table is used when a level is stored as
-    // linear averages below; here the average is formed in linear light and encoded once.
-    let to_linear = |value: u8| -> f32 {
-        let c = f32::from(value) / 255.0;
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let to_srgb = |linear: f32| -> u8 {
-        let linear = linear.clamp(0.0, 1.0);
-        let c = if linear <= 0.0031308 {
-            linear * 12.92
-        } else {
-            1.055 * linear.powf(1.0 / 2.4) - 0.055
-        };
-        (c * 255.0).round().clamp(0.0, 255.0) as u8
-    };
+    let levels = (u32::BITS - width.max(height).leading_zeros()) as usize;
+    let mut out = Vec::with_capacity(levels);
     let mut w = width;
     let mut h = height;
     out.push((w, h, rgba.to_vec()));
-    while w > 1 || h > 1 {
-        let nw = (w / 2).max(1);
-        let nh = (h / 2).max(1);
-        let mut next = vec![0u8; (nw * nh * 4) as usize];
-        let level = &out.last().unwrap().2;
-        for y in 0..nh {
-            for x in 0..nw {
-                // Colour sums are kept in linear light as floats; the other channels as integers.
-                let mut linear = [0.0f32; 3];
-                let mut alpha = 0u32;
-                let mut count = 0u32;
-                for dy in 0..2u32 {
-                    let sy = (y * 2 + dy).min(h - 1);
-                    for dx in 0..2u32 {
-                        let sx = (x * 2 + dx).min(w - 1);
-                        let si = ((sy * w + sx) * 4) as usize;
-                        if srgb_colour {
-                            for c in 0..3 {
-                                linear[c] += to_linear(level[si + c]);
-                            }
-                        } else {
-                            for c in 0..3 {
-                                linear[c] += f32::from(level[si + c]);
-                            }
-                        }
-                        alpha += u32::from(level[si + 3]);
-                        count += 1;
-                    }
-                }
-                let di = ((y * nw + x) * 4) as usize;
-                let count = count.max(1);
-                for c in 0..3 {
-                    let average = linear[c] / count as f32;
-                    next[di + c] = if srgb_colour {
-                        to_srgb(average)
-                    } else {
-                        (average as u32).min(255) as u8
-                    };
-                }
-                next[di + 3] = (alpha / count) as u8;
-            }
+    if srgb_colour {
+        while w > 1 || h > 1 {
+            let nw = (w / 2).max(1);
+            let nh = (h / 2).max(1);
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            downsample_level_srgb(w, h, &out[out.len() - 1].2, nw, nh, &mut next);
+            w = nw;
+            h = nh;
+            out.push((w, h, next));
         }
-        w = nw;
-        h = nh;
-        out.push((w, h, next));
+    } else {
+        while w > 1 || h > 1 {
+            let nw = (w / 2).max(1);
+            let nh = (h / 2).max(1);
+            let mut next = vec![0u8; (nw * nh * 4) as usize];
+            downsample_level_linear(w, h, &out[out.len() - 1].2, nw, nh, &mut next);
+            w = nw;
+            h = nh;
+            out.push((w, h, next));
+        }
     }
     out
 }
@@ -861,5 +1016,128 @@ mod tests {
         let value = chain[1].2[0];
         assert!((90..=92).contains(&value), "was {value}");
         assert!(value > 63, "plain averaging would give 63");
+    }
+
+    #[test]
+    fn srgb_lut_round_trips_every_byte_with_zero_error() {
+        let to_linear = srgb_to_linear_lut();
+        let to_srgb = linear_to_srgb_lut();
+        for b in 0u8..=255 {
+            let lin = to_linear[b as usize];
+            let exact = srgb_byte_to_linear_exact(b);
+            assert_eq!(lin.to_bits(), exact.to_bits(), "byte {b} linear mismatch");
+            let rt = linear_to_srgb_fast(lin, to_srgb);
+            assert_eq!(rt, b, "byte {b} round-trip gave {rt} (lin={lin})");
+        }
+    }
+
+    #[test]
+    fn srgb_lut_matches_exact_powf_within_one_lsb_on_2x2_grid() {
+        let to_linear = srgb_to_linear_lut();
+        let to_srgb = linear_to_srgb_lut();
+        let mut max_diff = 0u8;
+        let mut diff_1 = 0usize;
+        let mut total = 0usize;
+        // Every pair (a, b) across 0..=255 (diagonal + checkerboard 2x2 averages).
+        for a in 0u8..=255 {
+            for b in 0u8..=255 {
+                let avg = (srgb_byte_to_linear_exact(a) + srgb_byte_to_linear_exact(b)) * 0.5;
+                let exact = linear_to_srgb_byte_exact(avg);
+                let fast = linear_to_srgb_fast(
+                    (to_linear[a as usize]
+                        + to_linear[b as usize]
+                        + to_linear[a as usize]
+                        + to_linear[b as usize])
+                        * 0.25,
+                    to_srgb,
+                );
+                let diff = exact.abs_diff(fast);
+                if diff > 0 {
+                    diff_1 += 1;
+                }
+                max_diff = max_diff.max(diff);
+                total += 1;
+            }
+        }
+        // Exhaustive 4-way dark/toe region plus representative mid/high values.
+        let sample = [
+            0u8, 1, 2, 3, 5, 8, 10, 11, 12, 16, 32, 64, 96, 127, 128, 160, 192, 224, 254, 255,
+        ];
+        for &a in &sample {
+            for &b in &sample {
+                for &c in &sample {
+                    for &d in &sample {
+                        let avg = (srgb_byte_to_linear_exact(a)
+                            + srgb_byte_to_linear_exact(b)
+                            + srgb_byte_to_linear_exact(c)
+                            + srgb_byte_to_linear_exact(d))
+                            * 0.25;
+                        let exact = linear_to_srgb_byte_exact(avg);
+                        let fast = linear_to_srgb_fast(
+                            (to_linear[a as usize]
+                                + to_linear[b as usize]
+                                + to_linear[c as usize]
+                                + to_linear[d as usize])
+                                * 0.25,
+                            to_srgb,
+                        );
+                        let diff = exact.abs_diff(fast);
+                        if diff > 0 {
+                            diff_1 += 1;
+                        }
+                        max_diff = max_diff.max(diff);
+                        total += 1;
+                    }
+                }
+            }
+        }
+        println!(
+            "SRGB_LUT_ACCURACY total={total} exact_0={total_0} diff_1={diff_1} max_diff={max_diff}",
+            total_0 = total - diff_1
+        );
+        assert!(max_diff <= 1, "max LUT diff was {max_diff}");
+    }
+
+    #[test]
+    fn non_colour_mip_chain_matches_reference_for_odd_and_1d_sizes() {
+        for (w, h) in [(1u32, 1u32), (1, 5), (5, 1), (3, 5), (5, 3), (4, 4), (8, 4)] {
+            let mut rgba = vec![0u8; (w * h * 4) as usize];
+            for (i, byte) in rgba.iter_mut().enumerate() {
+                *byte = (i.wrapping_mul(53).wrapping_add(17) & 255) as u8;
+            }
+            let got = generate_mip_chain(w, h, &rgba, false);
+            // Reference implementation using original clamped 2x2 loop.
+            let mut expected = vec![(w, h, rgba)];
+            let (mut cw, mut ch) = (w, h);
+            while cw > 1 || ch > 1 {
+                let nw = (cw / 2).max(1);
+                let nh = (ch / 2).max(1);
+                let prev = &expected.last().unwrap().2;
+                let mut next = vec![0u8; (nw * nh * 4) as usize];
+                for y in 0..nh {
+                    for x in 0..nw {
+                        let mut sum = [0u32; 4];
+                        for dy in 0..2u32 {
+                            let sy = (y * 2 + dy).min(ch - 1);
+                            for dx in 0..2u32 {
+                                let sx = (x * 2 + dx).min(cw - 1);
+                                let si = ((sy * cw + sx) * 4) as usize;
+                                for c in 0..4 {
+                                    sum[c] += u32::from(prev[si + c]);
+                                }
+                            }
+                        }
+                        let di = ((y * nw + x) * 4) as usize;
+                        for c in 0..4 {
+                            next[di + c] = (sum[c] / 4) as u8;
+                        }
+                    }
+                }
+                cw = nw;
+                ch = nh;
+                expected.push((cw, ch, next));
+            }
+            assert_eq!(got, expected, "mismatch for {w}x{h}");
+        }
     }
 }

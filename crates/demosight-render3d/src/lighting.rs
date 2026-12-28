@@ -558,6 +558,10 @@ impl ShadowDirtyTracker {
         self.last_dynamic_fingerprint = None;
     }
 
+    fn needs_update(&self, dynamic_fingerprint: u64) -> bool {
+        self.static_stale || self.last_dynamic_fingerprint != Some(dynamic_fingerprint)
+    }
+
     /// Returns `(redraw_static, redraw_dynamic)`.
     fn begin_frame(&mut self, dynamic_fingerprint: u64) -> (bool, bool) {
         let redraw_static = std::mem::take(&mut self.static_stale);
@@ -774,6 +778,10 @@ impl SunShadow {
         }
         (self.matrix, self.texel) = bounds.map_or((Mat4::IDENTITY, 0.0), |b| sun_view(sun, b));
         self.dirty.mark_map_changed();
+    }
+
+    pub fn needs_update(&self, dynamic_fingerprint: u64) -> bool {
+        self.dirty.needs_update(dynamic_fingerprint)
     }
 
     pub fn update(
@@ -1366,15 +1374,21 @@ mod tests {
     #[test]
     fn shadow_dirty_tracker_skips_unchanged_frames() {
         let mut tracker = ShadowDirtyTracker::new();
+        assert!(tracker.needs_update(11));
         assert_eq!(tracker.begin_frame(11), (true, true));
         // Unchanged map and dynamic casters: skip both static and dynamic passes.
+        assert!(!tracker.needs_update(11));
         assert_eq!(tracker.begin_frame(11), (false, false));
         // Dynamic caster moved: skip static, redraw dynamic only.
+        assert!(tracker.needs_update(22));
         assert_eq!(tracker.begin_frame(22), (false, true));
+        assert!(!tracker.needs_update(22));
         assert_eq!(tracker.begin_frame(22), (false, false));
         // New map loaded: redraw static and dynamic.
         tracker.mark_map_changed();
+        assert!(tracker.needs_update(22));
         assert_eq!(tracker.begin_frame(22), (true, true));
+        assert!(!tracker.needs_update(22));
         assert_eq!(tracker.begin_frame(22), (false, false));
     }
 }

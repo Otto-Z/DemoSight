@@ -824,6 +824,7 @@ pub struct Render3d {
     effect_sphere_triangles: usize,
     effect_instance_buffer: wgpu::Buffer,
     effect_draws: Vec<EffectDraw>,
+    effect_instances_scratch: Vec<EffectInstance>,
     outline_slots: Vec<(usize, Team)>,
     effect_line_buffer: wgpu::Buffer,
     flames: flames::FlameRenderer,
@@ -1225,6 +1226,7 @@ impl Render3d {
             effect_sphere_triangles: sphere_i.len() / 3,
             effect_instance_buffer,
             effect_draws: Vec::new(),
+            effect_instances_scratch: Vec::new(),
             effect_line_buffer,
             flames: flames::FlameRenderer::new(device, &camera_bind_group_layout),
             effect_decal_buffer,
@@ -2325,19 +2327,21 @@ impl Render3d {
         self.effect_draws.extend(plan.opaque_effects);
         self.effect_opaque_count = self.effect_draws.len();
         self.effect_draws.extend(plan.transparent_effects);
-        let instances: Vec<EffectInstance> =
-            self.effect_draws.iter().map(|draw| draw.instance).collect();
-        if !instances.is_empty() {
+        self.effect_instances_scratch.clear();
+        self.effect_instances_scratch
+            .extend(self.effect_draws.iter().map(|draw| draw.instance));
+        let instance_count = self.effect_instances_scratch.len();
+        if instance_count > 0 {
             self.queue.write_buffer(
                 &self.effect_instance_buffer,
                 0,
-                bytemuck::cast_slice(&instances),
+                bytemuck::cast_slice(&self.effect_instances_scratch),
             );
         }
-        self.stats.effect_instances_uploaded = instances.len();
+        self.stats.effect_instances_uploaded = instance_count;
         self.stats.effect_instance_bytes_uploaded +=
-            (instances.len() * EFFECT_INSTANCE_BYTES) as u64;
-        self.stats.effects = instances.len();
+            (instance_count * EFFECT_INSTANCE_BYTES) as u64;
+        self.stats.effects = instance_count;
     }
 
     pub fn aspect(&self) -> f32 {
@@ -3303,79 +3307,85 @@ impl Render3d {
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("otto 3d encoder"),
             });
-        let mut skinned_casters = Vec::new();
-        for draw in &self.skinned_draws {
-            if let Some(resource) = self.agent_models.get(&draw.model_id) {
-                for part in &resource.skinned_parts_gpu {
-                    skinned_casters.push(lighting::DynamicShadowDraw {
-                        slot: draw.slot,
-                        vertex_buffer: &part.vertex_buffer,
-                        index_buffer: &part.index_buffer,
-                        index_count: part.index_count,
-                    });
-                }
-            }
-        }
-        let mut rigid_casters = Vec::new();
-        for draw in &self.static_actor_draws {
-            if let Some(model_id) = &draw.model_id {
-                let parts: &[StaticPartGpu] = if model_id == "__default__" {
-                    &self.agent_static_parts_gpu
-                } else {
-                    match self.agent_models.get(model_id) {
-                        Some(resource) => &resource.static_parts_gpu,
-                        None => &[],
-                    }
-                };
-                for part in parts {
-                    rigid_casters.push(lighting::DynamicShadowDraw {
-                        slot: draw.slot,
-                        vertex_buffer: &part.vertex_buffer,
-                        index_buffer: &part.index_buffer,
-                        index_count: part.index_count,
-                    });
-                }
-            } else if draw.fallback {
-                rigid_casters.push(lighting::DynamicShadowDraw {
-                    slot: draw.slot,
-                    vertex_buffer: &self.fallback_capsule_vb,
-                    index_buffer: &self.fallback_capsule_ib,
-                    index_count: self.fallback_capsule_index_count,
-                });
-                rigid_casters.push(lighting::DynamicShadowDraw {
-                    slot: draw.slot,
-                    vertex_buffer: &self.fallback_arrow_vb,
-                    index_buffer: &self.fallback_arrow_ib,
-                    index_count: self.fallback_arrow_index_count,
-                });
-            }
-        }
-        for draw in self.weapon_draws.iter().chain(&self.world_item_draws) {
-            if let Some(resource) = self.agent_models.get(&draw.model_id) {
-                for part in &resource.static_parts_gpu {
-                    rigid_casters.push(lighting::DynamicShadowDraw {
-                        slot: draw.slot,
-                        vertex_buffer: &part.vertex_buffer,
-                        index_buffer: &part.index_buffer,
-                        index_count: part.index_count,
-                    });
-                }
-            }
-        }
         let mut fingerprint = 0xcbf2_9ce4_8422_2325u64 ^ self.agent_model_generation;
         for h in self.dynamic_shadow_hashes {
             fingerprint ^= h;
             fingerprint = fingerprint.wrapping_mul(0x100_0000_01b3);
         }
-        let casters = lighting::DynamicShadowCasters {
-            fingerprint,
-            skin_bind_group: &self.skin_bind_group,
-            palette_stride: self.palette_stride,
-            skinned: &skinned_casters,
-            rigid: &rigid_casters,
-        };
-        self.sun_shadow
-            .update(&self.queue, &mut encoder, &self.material_batches, &casters);
+        if self.sun_shadow.needs_update(fingerprint) {
+            let mut skinned_casters = Vec::with_capacity(self.skinned_draws.len());
+            for draw in &self.skinned_draws {
+                if let Some(resource) = self.agent_models.get(&draw.model_id) {
+                    for part in &resource.skinned_parts_gpu {
+                        skinned_casters.push(lighting::DynamicShadowDraw {
+                            slot: draw.slot,
+                            vertex_buffer: &part.vertex_buffer,
+                            index_buffer: &part.index_buffer,
+                            index_count: part.index_count,
+                        });
+                    }
+                }
+            }
+            let mut rigid_casters = Vec::with_capacity(
+                self.static_actor_draws.len()
+                    + self.weapon_draws.len()
+                    + self.world_item_draws.len(),
+            );
+            for draw in &self.static_actor_draws {
+                if let Some(model_id) = &draw.model_id {
+                    let parts: &[StaticPartGpu] = if model_id == "__default__" {
+                        &self.agent_static_parts_gpu
+                    } else {
+                        match self.agent_models.get(model_id) {
+                            Some(resource) => &resource.static_parts_gpu,
+                            None => &[],
+                        }
+                    };
+                    for part in parts {
+                        rigid_casters.push(lighting::DynamicShadowDraw {
+                            slot: draw.slot,
+                            vertex_buffer: &part.vertex_buffer,
+                            index_buffer: &part.index_buffer,
+                            index_count: part.index_count,
+                        });
+                    }
+                } else if draw.fallback {
+                    rigid_casters.push(lighting::DynamicShadowDraw {
+                        slot: draw.slot,
+                        vertex_buffer: &self.fallback_capsule_vb,
+                        index_buffer: &self.fallback_capsule_ib,
+                        index_count: self.fallback_capsule_index_count,
+                    });
+                    rigid_casters.push(lighting::DynamicShadowDraw {
+                        slot: draw.slot,
+                        vertex_buffer: &self.fallback_arrow_vb,
+                        index_buffer: &self.fallback_arrow_ib,
+                        index_count: self.fallback_arrow_index_count,
+                    });
+                }
+            }
+            for draw in self.weapon_draws.iter().chain(&self.world_item_draws) {
+                if let Some(resource) = self.agent_models.get(&draw.model_id) {
+                    for part in &resource.static_parts_gpu {
+                        rigid_casters.push(lighting::DynamicShadowDraw {
+                            slot: draw.slot,
+                            vertex_buffer: &part.vertex_buffer,
+                            index_buffer: &part.index_buffer,
+                            index_count: part.index_count,
+                        });
+                    }
+                }
+            }
+            let casters = lighting::DynamicShadowCasters {
+                fingerprint,
+                skin_bind_group: &self.skin_bind_group,
+                palette_stride: self.palette_stride,
+                skinned: &skinned_casters,
+                rigid: &rigid_casters,
+            };
+            self.sun_shadow
+                .update(&self.queue, &mut encoder, &self.material_batches, &casters);
+        }
         self.shadow_cells = lighting::shadow_cells(
             self.sun_shadow.matrix,
             self.dynamic_shadow_spots.iter().flatten().copied(),
