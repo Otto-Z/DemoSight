@@ -63,7 +63,7 @@ impl ClipPlan {
         if !(1..=240).contains(&fps) {
             return invalid(format!("帧率 {fps}"));
         }
-        let mut first_frames = vec![0];
+        let mut first_frames = vec![0usize];
         let mut seconds = 0.0;
         for segment in &segments {
             if !(segment.start_tick.is_finite()
@@ -78,16 +78,23 @@ impl ClipPlan {
             if !(MIN_SPEED..=MAX_SPEED).contains(&segment.speed) {
                 return invalid(format!("播放速度 {}", segment.speed));
             }
-            seconds += segment.seconds(tick_rate);
+            let segment_seconds = segment.seconds(tick_rate);
+            if !segment_seconds.is_finite() {
+                return invalid(format!(
+                    "时间段 {} 到 {}",
+                    segment.start_tick, segment.end_tick
+                ));
+            }
+            seconds += segment_seconds;
+            if !seconds.is_finite() || seconds > MAX_CLIP_SECONDS {
+                return invalid(format!(
+                    "片段长 {seconds:.0} 秒，最长 {MAX_CLIP_SECONDS:.0} 秒"
+                ));
+            }
             // Rounding the running total keeps sound and picture together over many segments.
             let next = (seconds * f64::from(fps)).round() as usize;
             let previous = first_frames.last().copied().unwrap_or(0);
-            first_frames.push(next.max(previous + 1));
-        }
-        if seconds > MAX_CLIP_SECONDS {
-            return invalid(format!(
-                "片段长 {seconds:.0} 秒，最长 {MAX_CLIP_SECONDS:.0} 秒"
-            ));
+            first_frames.push(next.max(previous.saturating_add(1)));
         }
         Ok(Self {
             segments,
@@ -265,6 +272,44 @@ mod tests {
             (
                 "span overflows finite seconds",
                 vec![segment(-f64::MAX, f64::MAX, 1.0)],
+                64.0,
+                60,
+            ),
+        ];
+        for (label, segments, tick_rate, fps) in cases {
+            let err = ClipPlan::new(segments.clone(), *tick_rate, *fps)
+                .expect_err(&format!("expected Err for {label}"));
+            assert!(
+                matches!(err, ClipError::InvalidPlan(_)),
+                "{label}: unexpected {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extreme_durations_return_err_without_overflow_panic() {
+        let cases: &[(&str, Vec<ClipSegment>, f64, u32)] = &[
+            (
+                "multi-segment end_tick 1e20",
+                vec![segment(0.0, 1e20, 1.0), segment(0.0, 1e20, 1.0)],
+                64.0,
+                60,
+            ),
+            (
+                "single segment end_tick f64::MAX",
+                vec![segment(0.0, f64::MAX, 1.0)],
+                64.0,
+                60,
+            ),
+            (
+                "multi-segment end_tick f64::MAX",
+                vec![segment(0.0, f64::MAX, 1.0), segment(0.0, f64::MAX, 1.0)],
+                64.0,
+                60,
+            ),
+            (
+                "tiny valid speed pushes duration past MAX_CLIP_SECONDS",
+                vec![segment(0.0, 64.0 * 61.0, MIN_SPEED)],
                 64.0,
                 60,
             ),
