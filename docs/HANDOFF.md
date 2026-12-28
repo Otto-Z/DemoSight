@@ -1,6 +1,6 @@
 # 交接文档：现状、后续发展和具体操作
 
-更新于 2026-12-25（**DemoSight v0.1.0**）。读者是没有任何背景的下一个开发者或 AI。
+更新于 2026-12-28（**DemoSight v0.1.0**）。读者是没有任何背景的下一个开发者或 AI。
 规则在根目录 `AGENTS.md`，两份都要先读。这里写的都是已经确认过的事；没有确认的会直接写“没有确认”。
 
 ---
@@ -38,6 +38,12 @@ DemoSight 是一个独立于 CS2 的 Rust 程序，用 2D 和 3D 观看并复盘
 | 大狙一镜/二镜镜筒与 2px 十字线、AUG/SG 553 镜内点、CS2 整像素准星重写、导出与主界面共用绘制 | `SCOPE-CROSSHAIR.md` |
 | 播放期间观看的选手阵亡后自动切到下一位存活选手 | `DEATH-AUTO-SWITCH.md` |
 | Nuke 两层职业录像验证与多层雷达实体范围拟合修复 | `NUKE-DEMO.md` |
+| B1：补齐 Nuke 6 个中文点位名，过滤总结页自身/攻击者/同队/同阵营助攻 | `B1-NUKE-ASSISTS.md` |
+| B2：全场击杀按段导出为多个 MP4（复用单 `ClipSession`、防覆盖、取消保留前序文件） | `B2-EXPORT-KILL-SEGMENTS.md` |
+| B3：清理不再启动的旧自动分析界面/数据/路由死模块（共 2,983 行，解除 `demosight-app` 依赖） | `B3-REMOVE-LEGACY-ANALYSIS.md` |
+| B4：跨场统计补齐「每回合击杀」与「爆头率」（12 项，`RECORD_VERSION` 保持 2） | `B4-HISTORY-KILLS-HS.md` |
+| B5：深度范围切换为 wgpu 原生 `[0, 1]`（`directx::perspective` + 视锥近平面） | `B5-DEPTH-RANGE.md` |
+| B6：脱敏诊断摘要复制、打开日志文件夹入口、Windows 第三方许可核对与打包验收 | `B6-RELEASE-READINESS.md` |
 
 已知不足：
 
@@ -67,7 +73,7 @@ crates/
   demosight-clip       导出视频：纯 Rust H.264、AAC、MP4
   demosight-platform   Windows 相关：找 Steam、设置、旧目录迁移、热键、窗口
   demosight-logging    日志和崩溃报告
-  demosight-app        程序本身（DemoSightApp、review/ 界面、sight.rs 狙击镜与准星绘制）
+  demosight-app        程序本身（DemoSightApp、review/ 界面、sight.rs 狙击镜与准星绘制、clip_export.rs 批量导出）
   demosight-testkit    工具，不进安装包
 vendor/heatel          读 Source 2 文件的 MIT 库
 ```
@@ -120,9 +126,8 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 ## 6. 后续方向
 
-1. 收集用户反馈（地图、回合、截图、显卡、Windows 版本、日志）。
-2. 补测非 FACEIT 录像，以及 AMD/Intel 显卡和双显示器全屏。
-3. 帧率优化与深度范围 `[0, 1]` 切换评估。
-4. 决定是否清理不再启动的旧自动分析代码（`analysis_ui.rs`、`analysis_data.rs`、`analysis_route.rs`）。
-5. Nuke 6 个原始点位中文名确认（`Admin`、`Vending`、`Roof`、`HutRoof`、`LockerRoom`、`Observation`）与总结页助攻口径确认。
-6. 倒地与侧跑物理改善；公开发布前代码签名与第三方许可复查。
+1. 收集用户反馈（地图、回合、截图、显卡、Windows 版本、日志；可在「设置 → 文件夹」一键复制脱敏诊断摘要与打开日志文件夹）。
+2. 补测非 FACEIT 的普通官匹录像，以及 AMD/Intel 显卡和双显示器全屏。
+3. 真实窗口鼠标交互清单验收（Nuke 手动切层、缩放拖动地图、改键按 Esc、复制笔记粘贴、F11 全屏、系统保存文件夹对话框、真实听感）。
+4. 倒地穿墙与侧跑滑步物理改善。
+5. 公开发布前的 Windows 代码签名评估。
