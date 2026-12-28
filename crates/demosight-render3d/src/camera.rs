@@ -593,7 +593,7 @@ impl Camera {
             glam::Vec3::from_array(dir),
             glam::Vec3::from_array(up),
         );
-        let proj = glam::camera::rh::proj::opengl::perspective(
+        let proj = glam::camera::rh::proj::directx::perspective(
             vertical_fov_rad.max(1e-4),
             aspect.max(0.01),
             self.near.max(0.01),
@@ -888,7 +888,7 @@ mod tests {
     #[test]
     fn vertical_fov_is_constant_across_aspects() {
         let proj = |aspect: f32| {
-            glam::camera::rh::proj::opengl::perspective(
+            glam::camera::rh::proj::directx::perspective(
                 DEFAULT_VERTICAL_FOV_RAD,
                 aspect,
                 1.0,
@@ -912,6 +912,29 @@ mod tests {
         );
         approx(projection_aspect_for([1920, 1080], false), 16.0 / 9.0, EPS);
         approx(projection_aspect_for([1920, 1080], true), 4.0 / 3.0, EPS);
+    }
+
+    #[test]
+    fn projection_maps_near_to_zero_and_far_to_one() {
+        let mut c = Camera {
+            mode: CameraMode::Free,
+            near: 1.0,
+            far: 20_000.0,
+            ..Default::default()
+        };
+        c.free.position = WorldPoint::new(0.0, 0.0, 0.0);
+        c.free.yaw_deg = 0.0;
+        c.free.pitch_deg = 0.0;
+        let vp = c.view_proj(16.0 / 9.0);
+        let ndc_z = |dist: f32| {
+            let p = WorldPoint::new(dist, 0.0, 0.0).to_render();
+            let clip = vp * glam::Vec4::new(p[0], p[1], p[2], 1.0);
+            clip.z / clip.w
+        };
+        approx(ndc_z(1.0), 0.0, 1e-4);
+        approx(ndc_z(20_000.0), 1.0, 1e-4);
+        let mid = ndc_z(1.5);
+        assert!(mid > 0.0 && mid < 1.0, "1.5*near ndc z = {mid}");
     }
 
     #[test]
