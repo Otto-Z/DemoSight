@@ -44,6 +44,18 @@ DemoSight 是一个独立于 CS2 的 Rust 程序，用 2D 和 3D 观看并复盘
 | B4：跨场统计补齐「每回合击杀」与「爆头率」（12 项，`RECORD_VERSION` 保持 2） | `B4-HISTORY-KILLS-HS.md` |
 | B5：深度范围切换为 wgpu 原生 `[0, 1]`（`directx::perspective` + 视锥近平面） | `B5-DEPTH-RANGE.md` |
 | B6：脱敏诊断摘要复制、打开日志文件夹入口、Windows 第三方许可核对与打包验收 | `B6-RELEASE-READINESS.md` |
+| M1：倒地尸体穿墙改善（15.4% → 0.5%，-96.8%） | `M1-FALLEN-CLIPPING.md` |
+| M2：侧跑/斜跑/倒退方向片段时长混合校准 | `M2-STRAFE-SLIDE.md` |
+| M3：sRGB 线性 mip LUT 加速（9.62×）与渲染热路径优化 | `M3-PERF-MIP-LUT.md` |
+| M4：16 张本地官方竞技地图与 10 场样本点位名全量体检 | `M4-ALL-MAPS-AUDIT.md` |
+| M5：大狙开镜移动模糊视觉反馈（主界面与导出共用，附开关） | `M5-SNIPER-BLUR.md` |
+| M6：批量导出新增「全场多杀（2K+，每段一个文件）」快捷项 | `M6-EXPORT-MULTIKILL.md` |
+| M7：10 场样本全检、600 次跳转长跑 `soak`（0 泄漏）与畸形输入单测 | `M7-SOAK-AND-ROBUSTNESS.md` |
+| M8a / M8b：拆分 `app.rs` 与 `render3d/src/lib.rs` 巨型文件（零行为变更） | `M8A-SPLIT-APP.md` / `M8B-SPLIT-RENDER3D.md` |
+| S1：修复 `ClipPlan::new` 极端 `end_tick` 溢出隐患并补单测 | `S1-CLIP-PLAN-SAFETY.md` |
+| S2：大狙移动模糊真实录像（`demo21`）离屏对比取证 | `S2-SNIPER-BLUR-VISUAL.md` |
+| S3：总结页新增一键「复制战绩」纯文本摘要 | `S3-SUMMARY-COPY.md` |
+| M9：全工作区、38 开关矩阵、终验截图、打包与总报告 | `MARATHON-SUMMARY.md` |
 
 已知不足：
 
@@ -51,7 +63,7 @@ DemoSight 是一个独立于 CS2 的 Rust 程序，用 2D 和 3D 观看并复盘
 |---|---|
 | 没有非 FACEIT 的普通匹配录像核对 | 已有 8 场 FACEIT（Mirage/Dust2/Anubis/Inferno）和 2 场职业 Nuke |
 | 只在一台电脑上测过 | RTX 5060 Ti，单显示器；AMD/Intel 显卡与双显示器未测 |
-| 倒地时少数人肢体碰进墙，侧跑脚有点滑 | 先放着 |
+| 倒地悬崖边缘极少数情况 | 9 场 1,403 具尸体已降至 7 具（0.5%），剩余 6 具为高差坠落墙边需 >32u 推离 |
 | 光照和游戏不完全一样 | 颜色接近，未逐点对照 |
 
 ---
@@ -65,7 +77,7 @@ crates/
   demosight-playback   回放时钟、快捷键表
   demosight-map2d      2D 图层
   demosight-assets     只读 CS2 文件：地图、材质、天空、远景、模型、动画、碰撞、声音定义、地图缓存
-  demosight-render3d   wgpu 渲染：主体着色器、太阳和阴影、烟、火、蒙皮、狙击镜与准星几何
+  demosight-render3d   wgpu 渲染：拆分自 `lib.rs`（`types`、`textures`、`pipelines`、`scene_upload`、`frame_render`、`tests`）+ `lighting`、`camera`、`hud`、`smoke`、`flames`、`materials`、`scope`、`skinning`、`sky`、`world`
   demosight-audio      混音、空间声、时间线
   demosight-analysis   赛后分析指标（定义见 docs/metrics.md）
   demosight-review     每局数据：回合、首杀、补枪、残局、道具、KAST、经济
@@ -73,7 +85,7 @@ crates/
   demosight-clip       导出视频：纯 Rust H.264、AAC、MP4
   demosight-platform   Windows 相关：找 Steam、设置、旧目录迁移、热键、窗口
   demosight-logging    日志和崩溃报告
-  demosight-app        程序本身（DemoSightApp、review/ 界面、sight.rs 狙击镜与准星绘制、clip_export.rs 批量导出）
+  demosight-app        程序本身（`app/` 拆为 `mod`、`background`、`scene_sync`、`practice`、`camera_sync`、`tests`；`review/` 界面；`sight.rs`；`clip_export.rs`）
   demosight-testkit    工具，不进安装包
 vendor/heatel          读 Source 2 文件的 MIT 库
 ```
@@ -128,6 +140,6 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 
 1. 收集用户反馈（地图、回合、截图、显卡、Windows 版本、日志；可在「设置 → 文件夹」一键复制脱敏诊断摘要与打开日志文件夹）。
 2. 补测非 FACEIT 的普通官匹录像，以及 AMD/Intel 显卡和双显示器全屏。
-3. 真实窗口鼠标交互清单验收（Nuke 手动切层、缩放拖动地图、改键按 Esc、复制笔记粘贴、F11 全屏、系统保存文件夹对话框、真实听感）。
-4. 倒地穿墙与侧跑滑步物理改善。
+3. 真实窗口鼠标交互清单验收（Nuke 手动切层、缩放拖动地图、改键按 Esc、复制笔记/战绩粘贴、F11 全屏、系统保存文件夹对话框、真实听感）。
+4. 若有需要，进一步评估高差坠落墙边的倒地推离上限。
 5. 公开发布前的 Windows 代码签名评估。
