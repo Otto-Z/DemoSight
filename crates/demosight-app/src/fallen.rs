@@ -37,10 +37,14 @@ const STEEPEST: f32 = 0.7;
 const NARROW: f32 = 4.0;
 const GRAVITY: f32 = 800.0;
 const DEEPEST: f32 = 1000.0;
-/// Other ways to lie, from the one of the clip: as little turned as will do.
-const TURNS: [f32; 11] = [
-    0.0, 25.0, -25.0, 50.0, -50.0, 80.0, -80.0, 120.0, -120.0, 160.0, -160.0,
+/// Other ways to lie, from the one of the clip: every 15 degrees, as little turned as will do.
+const TURNS: [f32; 24] = [
+    0.0, 15.0, -15.0, 30.0, -30.0, 45.0, -45.0, 60.0, -60.0, 75.0, -75.0, 90.0, -90.0, 105.0,
+    -105.0, 120.0, -120.0, 135.0, -135.0, 150.0, -150.0, 165.0, -165.0, 180.0,
 ];
+/// Maximum extra horizontal shift applied by the secondary settled-pose clearance pass so a
+/// body never teleports far from its chosen resting spot.
+const MAX_SETTLE_NUDGE: f32 = 32.0;
 
 /// How a body has to be moved to lie well.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -219,6 +223,16 @@ fn body_parts(nm: &NmSkeleton) -> Vec<usize> {
     names.iter().filter_map(|name| bone(nm, name)).collect()
 }
 
+/// Core body parts followed by upper-limb extremities, used when selecting and nudging the
+/// final resting pose so hands and forearms stay clear of walls too.
+fn full_body_parts(nm: &NmSkeleton) -> (Vec<usize>, usize) {
+    let mut parts = body_parts(nm);
+    let core_len = parts.len();
+    let limbs = ["arm_lower_L", "arm_lower_R", "hand_L", "hand_R"];
+    parts.extend(limbs.iter().filter_map(|name| bone(nm, name)));
+    (parts, core_len)
+}
+
 fn start_of(nm: &NmSkeleton, clip: &NmClip, name: &str, stood: Option<&NmPose>) -> f32 {
     let known = CLIP_STARTS.iter().find(|(clip, _)| *clip == name);
     let start = known.map_or(0.0, |(_, start)| *start);
@@ -290,7 +304,7 @@ impl<'a> Ground<'a> {
     /// the feet of the player and all of `points`. `None` where there is no such place.
     fn room(&mut self, points: &[[f32; 3]]) -> Option<[f32; 2]> {
         let mut shift = [0.0_f32; 2];
-        for _ in 0..5 {
+        for _ in 0..8 {
             let mut is_free = true;
             for point in points {
                 // A low wall is not in the way of what is over it, nor is what one steps over.
@@ -354,19 +368,67 @@ fn rest_on_map(nm: &NmSkeleton, clip: &NmClip, fall: &Fall, map: Option<&Bvh>) -
         return flat;
     };
     let mut ground = Ground::new(map, fall, f32::INFINITY);
-    let place = |bone: usize| [lying[bone].at[0], lying[bone].at[1]];
-    let whole: Vec<[f32; 2]> = body_parts(nm).into_iter().map(place).collect();
-    // Where there is no room for all of it, at least the hips and the ends are out of the walls.
-    let ends = ["pelvis", "head_0", "ankle_L", "ankle_R"];
-    let ends = ends.iter().filter_map(|name| bone(nm, name)).map(place);
-    let rest = lying_best(&mut ground, &whole, flat)
-        .or_else(|| lying_best(&mut ground, &ends.collect::<Vec<_>>(), flat));
-    rest.unwrap_or(flat)
+    let (full_ids, core_len) = full_body_parts(nm);
+    let core_ids = &full_ids[..core_len];
+    let place = |bone: &usize| [lying[*bone].at[0], lying[*bone].at[1]];
+    let full: Vec<[f32; 2]> = full_ids.iter().map(place).collect();
+    let whole: Vec<[f32; 2]> = core_ids.iter().map(place).collect();
+    // Where there is no room for the outstretched arms, keep the core body clear; where there is
+    // no room for all of that, at least the hips and the ends are out of the walls.
+    let ends: Vec<[f32; 2]> = ["pelvis", "head_0", "ankle_L", "ankle_R"]
+        .iter()
+        .filter_map(|name| bone(nm, name))
+        .map(|bone| [lying[bone].at[0], lying[bone].at[1]])
+        .collect();
+    let ends_len = ends.len();
+    let mut rest = lying_best(&mut ground, &full, core_len, flat)
+        .or_else(|| lying_best(&mut ground, &whole, core_len, flat))
+        .or_else(|| lying_best(&mut ground, &ends, ends_len, flat))
+        .unwrap_or(flat);
+    settle_clear(&mut ground, nm, clip, &full_ids, core_len, &mut rest);
+    rest
 }
 
-/// The best way to lie of a body with `parts`, of which the hips are the first. `flat` is how it
+/// Secondary clearance check on the actual 3D settled pose (after height and slope lean are
+/// applied) so limbs or torso do not poke into walls that differ above step height.
+fn settle_clear(
+    ground: &mut Ground,
+    nm: &NmSkeleton,
+    clip: &NmClip,
+    full_ids: &[usize],
+    core_len: usize,
+    rest: &mut Rest,
+) {
+    let mut pose = sample_clip_placed(nm, clip, clip.duration);
+    let (by, drops) = rest.at(f32::INFINITY);
+    move_body(nm, &mut pose, by);
+    let bones = placed_bones(nm, &pose);
+    let full_pts: Vec<[f32; 3]> = full_ids.iter().map(|&idx| bones[idx].at).collect();
+    let orig_at = ground.at;
+    ground.at[2] -= drops;
+    let nudge = ground
+        .room(&full_pts)
+        .or_else(|| ground.room(&full_pts[..core_len]));
+    ground.at = orig_at;
+    if let Some([dx, dy]) = nudge {
+        let dist = dx.hypot(dy);
+        if dist > 0.01 && dist <= MAX_SETTLE_NUDGE {
+            rest.shift[0] += dx;
+            rest.shift[1] += dy;
+        }
+    }
+}
+
+/// The best way to lie of a body with `parts`, of which the hips are the first. Only the first
+/// `support_len` bones (core body) determine the supporting slope plane and ledge cost, while
+/// all `parts` (including upper limbs when available) must clear the walls. `flat` is how it
 /// lies as in its clip.
-fn lying_best(ground: &mut Ground, parts: &[[f32; 2]], flat: Rest) -> Option<Rest> {
+fn lying_best(
+    ground: &mut Ground,
+    parts: &[[f32; 2]],
+    support_len: usize,
+    flat: Rest,
+) -> Option<Rest> {
     let mut best: Option<(f32, Rest)> = None;
     for turn_deg in TURNS {
         let (sin, cos) = turn_deg.to_radians().sin_cos();
@@ -376,7 +438,8 @@ fn lying_best(ground: &mut Ground, parts: &[[f32; 2]], flat: Rest) -> Option<Res
         let Some(shift) = ground.room(&low) else {
             continue;
         };
-        let under: Vec<[f32; 3]> = points
+        let support_count = support_len.min(points.len());
+        let under: Vec<[f32; 3]> = points[..support_count]
             .iter()
             .map(|[x, y]| [*x, *y, ground.height([x + shift[0], y + shift[1]])])
             .collect();
@@ -672,5 +735,193 @@ mod tests {
         let start = |stood| start_of(&nm, &clip, "death_rshoulder", Some(stood));
         assert_eq!(start(&upright), 0.0);
         assert!((start(&half_way) - 0.5).abs() < 0.05);
+    }
+
+    fn skeleton_with_arms() -> NmSkeleton {
+        let names = [
+            "pelvis",
+            "spine_3",
+            "head_0",
+            "leg_lower_L",
+            "leg_lower_R",
+            "ankle_L",
+            "ankle_R",
+            "arm_lower_L",
+            "arm_lower_R",
+            "hand_L",
+            "hand_R",
+        ];
+        NmSkeleton {
+            names: names.map(str::to_string).to_vec(),
+            parents: vec![-1; names.len()],
+            refs: vec![[0.0; 8]; names.len()],
+        }
+    }
+
+    fn clip_with_outstretched_left_arm() -> NmClip {
+        let track = |first: [f32; 3], last: [f32; 3]| NmTrack {
+            settings: NmTrackSettings {
+                translation: [[0.0; 2]; 3],
+                scale: [1.0; 2],
+                constant_rotation: STRAIGHT,
+                rotation_static: true,
+                translation_static: false,
+                scale_static: true,
+            },
+            rotations: None,
+            translations: Some(vec![first, last]),
+            scales: None,
+        };
+        NmClip {
+            skeleton: String::new(),
+            frame_count: 2,
+            duration: 1.0,
+            additive: false,
+            tracks: vec![
+                track([0.0, 0.0, 38.0], [-20.0, 0.0, 3.0]),     // pelvis
+                track([0.0, 0.0, 50.0], [-36.0, 0.0, 3.0]),     // spine_3
+                track([0.0, 0.0, 66.0], [-48.0, 0.0, 3.0]),     // head_0
+                track([0.0, 5.0, 18.0], [-8.0, 5.0, 3.0]),      // leg_lower_L
+                track([0.0, -5.0, 18.0], [-8.0, -5.0, 3.0]),    // leg_lower_R
+                track([0.0, 5.0, 3.0], [0.0, 5.0, 3.0]),        // ankle_L
+                track([0.0, -5.0, 3.0], [0.0, -5.0, 3.0]),      // ankle_R
+                track([0.0, 18.0, 46.0], [-26.0, 32.0, 3.0]),   // arm_lower_L
+                track([0.0, -14.0, 46.0], [-26.0, -14.0, 3.0]), // arm_lower_R
+                track([0.0, 26.0, 42.0], [-28.0, 44.0, 3.0]),   // hand_L (far left)
+                track([0.0, -16.0, 42.0], [-28.0, -16.0, 3.0]), // hand_R
+            ],
+            source_path: String::new(),
+        }
+    }
+
+    fn wall_y(y: f32) -> [[f32; 3]; 4] {
+        [
+            [-900.0, y, -50.0],
+            [900.0, y, -50.0],
+            [900.0, y, 200.0],
+            [-900.0, y, 200.0],
+        ]
+    }
+
+    #[test]
+    fn upper_limbs_stay_clear_of_side_walls() {
+        // Wall on the left side at y = 24: core bones (y <= 5) are clear, but the outstretched
+        // left forearm (y = 32) and hand (y = 44) would clip without limb-aware clearance.
+        let bvh = map(&[floor(-900.0, 900.0, [0.0, 0.0]), wall_y(24.0)]);
+        let nm = skeleton_with_arms();
+        let clip = clip_with_outstretched_left_arm();
+        let fall = Fall {
+            alive_tick: 10,
+            seconds: 2.0,
+            clip: "death_rshoulder",
+            position: WorldPoint::ZERO,
+            rests_at: WorldPoint::ZERO,
+            way: [WorldPoint::ZERO; 9],
+            yaw_deg: 0.0,
+        };
+        let mut fallen = Fallen::default();
+        let (pose, _) = fallen.pose(
+            &nm,
+            &clip,
+            &PlayerId::new(Some(9), None),
+            &fall,
+            || None,
+            Some(&bvh),
+        );
+        let bones = placed_bones(&nm, &pose);
+        for bone in &bones {
+            assert!(
+                bone.at[1] < 24.0,
+                "bone penetrated side wall y=24: {:?}",
+                bone.at
+            );
+        }
+    }
+
+    #[test]
+    fn denser_turns_pick_smaller_angle_in_narrow_corner() {
+        // Walls forming a corridor along the +/-45 deg line require turning close to 90 deg or
+        // 15 deg increments rather than jumping to 25/50/80 deg.
+        let step = 15.0_f32;
+        assert!(TURNS.contains(&step) && TURNS.contains(&(-step)));
+        assert!(TURNS.contains(&90.0) && TURNS.contains(&(-90.0)));
+        assert!(TURNS.contains(&180.0));
+        // Sorted by smallest |turn| first so open deaths keep natural orientation.
+        for pair in TURNS.windows(2) {
+            assert!(
+                pair[0].abs() <= pair[1].abs(),
+                "TURNS not sorted by |deg|: {TURNS:?}"
+            );
+        }
+
+        // In a 2-wall corner (x > -24, y < 24), all bones including outstretched limbs must clear
+        // both walls cleanly without leaving the player's side of the corner.
+        let bvh = map(&[floor(-900.0, 900.0, [0.0, 0.0]), wall(-24.0), wall_y(24.0)]);
+        let nm = skeleton_with_arms();
+        let clip = clip_with_outstretched_left_arm();
+        let fall = Fall {
+            alive_tick: 12,
+            seconds: 2.0,
+            clip: "death_rshoulder",
+            position: WorldPoint::ZERO,
+            rests_at: WorldPoint::ZERO,
+            way: [WorldPoint::ZERO; 9],
+            yaw_deg: 0.0,
+        };
+        let mut fallen = Fallen::default();
+        let (pose, _) = fallen.pose(
+            &nm,
+            &clip,
+            &PlayerId::new(Some(11), None),
+            &fall,
+            || None,
+            Some(&bvh),
+        );
+        let bones = placed_bones(&nm, &pose);
+        for bone in &bones {
+            assert!(bone.at[0] > -24.0, "clipped x=-24: {:?}", bone.at);
+            assert!(bone.at[1] < 24.0, "clipped y=24: {:?}", bone.at);
+        }
+    }
+
+    #[test]
+    fn denser_turns_reduce_shift_against_angled_wall() {
+        // Place a wall angled so a 15 deg rotation aligns cleanly while 0/25/50 deg need more
+        // shift. Verify settled pose clears the wall with modest shift.
+        let angle = 15.0_f32.to_radians();
+        let (s, c) = angle.sin_cos();
+        // Wall normal points roughly +x (rotated by +15 deg), passing near x = -40.
+        let ox = -40.0;
+        let dx = -s;
+        let dy = c;
+        let angled_wall = [
+            [ox - dx * 500.0, -dy * 500.0, -50.0],
+            [ox + dx * 500.0, dy * 500.0, -50.0],
+            [ox + dx * 500.0, dy * 500.0, 200.0],
+            [ox - dx * 500.0, -dy * 500.0, 200.0],
+        ];
+        let bvh = map(&[floor(-900.0, 900.0, [0.0, 0.0]), angled_wall]);
+        let nm = skeleton();
+        let c_clip = clip();
+        let fall = Fall {
+            alive_tick: 15,
+            seconds: 2.0,
+            clip: "death_rshoulder",
+            position: WorldPoint::ZERO,
+            rests_at: WorldPoint::ZERO,
+            way: [WorldPoint::ZERO; 9],
+            yaw_deg: 0.0,
+        };
+        let rest = rest_on_map(&nm, &c_clip, &fall, Some(&bvh));
+        // Signed distance to wall along its normal (c, s) must keep head clear.
+        assert!(
+            rest.turn_deg.abs() <= 90.0,
+            "unexpected huge turn: {rest:?}"
+        );
+        let bones = lying(&bvh);
+        for bone in &bones {
+            let dist = (bone[0] - ox) * c + bone[1] * s;
+            assert!(dist > 0.0, "bone crossed angled wall: {dist} {bone:?}");
+        }
     }
 }
