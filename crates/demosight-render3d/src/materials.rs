@@ -71,7 +71,10 @@ impl Frustum {
             combine(r3, r0, -1.0), // right:  w - x >= 0
             combine(r3, r1, 1.0),  // bottom: w + y >= 0
             combine(r3, r1, -1.0), // top:    w - y >= 0
-            combine(r3, r2, 1.0),  // near:   w + z >= 0
+            FrustumPlane {
+                normal: [r2[0], r2[1], r2[2]],
+                d: r2[3],
+            }, // near:   z >= 0 (wgpu [0, 1])
             combine(r3, r2, -1.0), // far:    w - z >= 0
         ];
         for plane in &mut planes {
@@ -686,6 +689,17 @@ mod tests {
             max: [1.0, 1.0, 1.0],
         };
         assert!(frustum.intersects_aabb(&at_eye));
+        // Box entirely in front of near plane (distance 1.0) must be rejected; just past it kept.
+        let before_near = Aabb {
+            min: [0.1, -0.5, -0.5],
+            max: [0.9, 0.5, 0.5],
+        };
+        assert!(!frustum.intersects_aabb(&before_near));
+        let past_near = Aabb {
+            min: [1.1, -0.5, -0.5],
+            max: [2.0, 0.5, 0.5],
+        };
+        assert!(frustum.intersects_aabb(&past_near));
     }
 
     #[test]
