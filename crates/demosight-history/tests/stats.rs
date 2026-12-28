@@ -2,7 +2,7 @@
 
 mod sample;
 
-use demosight_history::record::{MatchRecord, RoundLine, Utility};
+use demosight_history::record::{DeathRecord, MatchRecord, RoundLine, Utility};
 use demosight_history::stats::{Ratio, Verdict};
 use demosight_history::{Filter, History, Metric, Side};
 use sample::{busy_match, death, opening, quiet_match, steam, throw};
@@ -405,4 +405,114 @@ fn compare(history: &History<'_>, filter: &Filter, games: &[MatchRecord], player
         used.flashes.places.iter().map(|p| p.thrown).sum::<usize>(),
         flashes as usize
     );
+}
+
+#[test]
+fn kills_per_round_and_headshot_rate_sum_counts_and_skip_team_kills() {
+    let mut g1 = quiet_match(1, "de_mirage", 2);
+    g1.deaths.push(DeathRecord {
+        round: 0,
+        tick: 10,
+        seconds: 10.0,
+        victim: 5,
+        attacker: Some(0),
+        assister: None,
+        by_opponent: true,
+        weapon: "AK-47".into(),
+        headshot: true,
+        opening: false,
+        trade: false,
+        traded: false,
+        victim_blind: false,
+        at: None,
+        place: None,
+        attacker_place: None,
+    });
+    // Team kill must be ignored by both metrics.
+    g1.deaths.push(DeathRecord {
+        round: 0,
+        tick: 20,
+        seconds: 12.0,
+        victim: 1,
+        attacker: Some(0),
+        assister: None,
+        by_opponent: false,
+        weapon: "AK-47".into(),
+        headshot: true,
+        opening: false,
+        trade: false,
+        traded: false,
+        victim_blind: false,
+        at: None,
+        place: None,
+        attacker_place: None,
+    });
+    let mut g2 = quiet_match(2, "de_dust2", 2);
+    g2.deaths.push(DeathRecord {
+        round: 0,
+        tick: 10,
+        seconds: 10.0,
+        victim: 5,
+        attacker: Some(0),
+        assister: None,
+        by_opponent: true,
+        weapon: "AK-47".into(),
+        headshot: false,
+        opening: false,
+        trade: false,
+        traded: false,
+        victim_blind: false,
+        at: None,
+        place: None,
+        attacker_place: None,
+    });
+    g2.deaths.push(DeathRecord {
+        round: 1,
+        tick: 50,
+        seconds: 10.0,
+        victim: 5,
+        attacker: Some(0),
+        assister: None,
+        by_opponent: true,
+        weapon: "AK-47".into(),
+        headshot: false,
+        opening: false,
+        trade: false,
+        traded: false,
+        victim_blind: false,
+        at: None,
+        place: None,
+        attacker_place: None,
+    });
+
+    let games = [g1, g2];
+    let history = History::new(&games);
+    let me = Filter::player(steam(0));
+    let kpr = history.total(&me, Metric::KillsPerRound);
+    let hs = history.total(&me, Metric::HeadshotRate);
+    assert_eq!(kpr, Ratio::new(3, 4));
+    assert_eq!(hs, Ratio::new(1, 3));
+
+    // Player with zero kills has no headshot rate.
+    let quiet = Filter::player(steam(2));
+    assert_eq!(
+        history.total(&quiet, Metric::KillsPerRound),
+        Ratio::new(0, 4)
+    );
+    assert_eq!(history.total(&quiet, Metric::HeadshotRate).value(), None);
+
+    // T + CT and per-map totals match overall total.
+    let as_t = me.clone().as_side(Side::T);
+    let as_ct = me.clone().as_side(Side::Ct);
+    for metric in [Metric::KillsPerRound, Metric::HeadshotRate] {
+        let t = history.total(&as_t, metric);
+        let ct = history.total(&as_ct, metric);
+        let total = history.total(&me, metric);
+        assert_eq!(t.amount + ct.amount, total.amount);
+        assert_eq!(t.of + ct.of, total.of);
+        let m1 = history.total(&me.clone().on_map("de_mirage"), metric);
+        let m2 = history.total(&me.clone().on_map("de_dust2"), metric);
+        assert_eq!(m1.amount + m2.amount, total.amount);
+        assert_eq!(m1.of + m2.of, total.of);
+    }
 }

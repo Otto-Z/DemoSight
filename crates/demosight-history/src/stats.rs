@@ -95,6 +95,10 @@ pub enum Metric {
     /// Deaths a teammate traded.
     TradedDeaths,
     TakingPart,
+    /// Kills of opponents per round.
+    KillsPerRound,
+    /// Share of opponent kills that were headshots.
+    HeadshotRate,
     /// Damage per round.
     Damage,
     /// Damage with grenades and fire per round.
@@ -117,11 +121,13 @@ pub enum Unit {
 }
 
 impl Metric {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::OpeningSuccess,
         Self::OpeningTaken,
         Self::TradedDeaths,
         Self::TakingPart,
+        Self::KillsPerRound,
+        Self::HeadshotRate,
         Self::Damage,
         Self::UtilityDamage,
         Self::FlashSuccess,
@@ -136,6 +142,8 @@ impl Metric {
             Self::OpeningTaken => "参与首杀对决",
             Self::TradedDeaths => "阵亡后被补枪",
             Self::TakingPart => "参与率",
+            Self::KillsPerRound => "每回合击杀",
+            Self::HeadshotRate => "爆头率",
             Self::Damage => "每回合伤害",
             Self::UtilityDamage => "每回合道具伤害",
             Self::FlashSuccess => "闪光有效率",
@@ -151,8 +159,10 @@ impl Metric {
             | Self::OpeningTaken
             | Self::TradedDeaths
             | Self::TakingPart
+            | Self::HeadshotRate
             | Self::FlashSuccess => Unit::Share,
-            Self::Damage
+            Self::KillsPerRound
+            | Self::Damage
             | Self::UtilityDamage
             | Self::FlashedPerFlash
             | Self::HeDamage
@@ -676,6 +686,11 @@ impl<'a> Seat<'a> {
                 self.lost().count(),
             ),
             Metric::TakingPart => Ratio::new(sum(|line| u32::from(line.took_part)), rounds()),
+            Metric::KillsPerRound => Ratio::new(count(self.kills().count()), rounds()),
+            Metric::HeadshotRate => share(
+                self.kills().filter(|death| death.headshot).count(),
+                self.kills().count(),
+            ),
             Metric::Damage => Ratio::new(sum(|line| line.damage), rounds()),
             Metric::UtilityDamage => Ratio::new(sum(|line| line.utility_damage), rounds()),
             Metric::FlashSuccess => share(

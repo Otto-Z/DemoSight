@@ -205,7 +205,7 @@ fn cross_checks(history: &History<'_>, paths: &[PathBuf]) {
         opponent_deaths_differ += usize::from(opponent_deaths != history_deaths);
 
         // 1. Per-match totals added up against the total over all matches, through History.
-        let mut sums = [Ratio::default(); 10];
+        let mut sums = vec![Ratio::default(); metrics.len()];
         let (mut sum_kills, mut sum_deaths) = (0usize, 0usize);
         for game in &games {
             let one = History::new(std::iter::once(*game));
@@ -294,7 +294,7 @@ fn cross_checks(history: &History<'_>, paths: &[PathBuf]) {
         }
 
         // 3. Each map added up equals the total.
-        let mut by_map = [Ratio::default(); 10];
+        let mut by_map = vec![Ratio::default(); metrics.len()];
         for (map, _) in history.maps(player.steam_id) {
             let on_map = all.clone().on_map(map);
             for (slot, metric) in metrics.into_iter().enumerate() {
@@ -367,7 +367,8 @@ fn cross_checks(history: &History<'_>, paths: &[PathBuf]) {
         println!("  {line}");
     }
     println!(
-        "\n1 逐场相加 = 总计（History 的 10 个指标）：{}（{} 人里不一致 {} 人）",
+        "\n1 逐场相加 = 总计（History 的 {} 个指标）：{}（{} 人里不一致 {} 人）",
+        Metric::ALL.len(),
         if per_match_failures == 0 {
             "对"
         } else {
@@ -415,7 +416,7 @@ fn cross_checks(history: &History<'_>, paths: &[PathBuf]) {
         amount_bad
     );
     println!(
-        "  说明：跨场统计里没有“命中率”“爆头率”这两个指标，只有首杀成功率、参与首杀对决、阵亡后被补枪、参与率（KAST）、闪光有效率这些比率；命中率和爆头率无法在这里核对"
+        "  说明：跨场统计已包含爆头率、每回合击杀、首杀成功率、参与首杀对决、阵亡后被补枪、参与率（KAST）、闪光有效率等；暂未统计子弹命中率"
     );
 }
 
