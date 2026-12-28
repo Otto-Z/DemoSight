@@ -121,12 +121,38 @@ impl Motion {
     }
 
     pub fn speed(&self) -> f32 {
-        self.velocity[0].hypot(self.velocity[1])
+        let speed = self.velocity[0].hypot(self.velocity[1]);
+        if speed.is_finite() { speed } else { 0.0 }
     }
 
     /// How much of the steps is running and not walking.
     fn runs(&self) -> f32 {
         ((self.speed() - WALK_SPEED) / (RUN_SPEED - WALK_SPEED)).clamp(0.0, 1.0)
+    }
+
+    /// Blended loop duration in seconds for the current stance and movement direction, matching
+    /// the directional clip selection and weights used by `pose_of`.
+    fn loop_seconds<'a>(&self, clips: &impl Fn(&str) -> Option<&'a NmClip>) -> f32 {
+        let hold = self.main_hold();
+        let (to, next, turned) = directions(self.velocity);
+        let between = |a: f32, b: f32, share: f32| a + (b - a) * share;
+        let clip_duration = |stance, direction| {
+            step_clip(clips, hold, stance, direction)
+                .map(|clip| clip.duration)
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(1.0)
+        };
+        let duration = |stance| {
+            let first = clip_duration(stance, to);
+            if turned <= 0.0 {
+                first
+            } else {
+                let second = clip_duration(stance, next);
+                between(first, second, turned)
+            }
+        };
+        let upright = between(duration("_walk"), duration("_run"), self.runs());
+        between(upright, duration("_crouch"), self.crouched)
     }
 
     /// Where in the loop of their steps, 0 to 1, a player is `seconds` after they were at
@@ -137,16 +163,13 @@ impl Motion {
         phase: f32,
         seconds: f32,
     ) -> f32 {
-        let hold = self.main_hold();
-        let duration = |stance| clip_of(clips, hold, stance).map_or(1.0, |clip| clip.duration);
         let between = |a: f32, b: f32, share: f32| a + (b - a) * share;
-        let upright = between(duration("_walk"), duration("_run"), self.runs());
-        let loop_seconds = between(upright, duration("_crouch"), self.crouched);
+        let loop_seconds = self.loop_seconds(clips);
         let fastest = between(HURRY_SPEED, CROUCH_SPEED, self.crouched);
         let hurry = (self.speed() / fastest).clamp(1.0, 2.0);
-        let next = phase + seconds * hurry / loop_seconds.max(0.05);
-        if next.is_finite() {
-            next.rem_euclid(1.0)
+        let advanced = phase + seconds * hurry / loop_seconds.max(0.05);
+        if advanced.is_finite() {
+            advanced.rem_euclid(1.0)
         } else {
             phase
         }
@@ -183,6 +206,12 @@ fn velocity_seen(
 /// The two directions there are clips of on either side of the way someone moves, and how much
 /// of the second one is seen. Each is the end of the key of a clip.
 fn directions(velocity: [f32; 2]) -> (&'static str, &'static str, f32) {
+    if !velocity[0].is_finite()
+        || !velocity[1].is_finite()
+        || (velocity[0] == 0.0 && velocity[1] == 0.0)
+    {
+        return ("", "", 0.0);
+    }
     let turned = velocity[1]
         .atan2(velocity[0])
         .to_degrees()
@@ -234,6 +263,18 @@ fn steps_of<'a>(
     clips(&format!("{hold}{stance}_{direction}"))
 }
 
+fn step_clip<'a>(
+    clips: &impl Fn(&str) -> Option<&'a NmClip>,
+    hold: &str,
+    stance: &str,
+    direction: &str,
+) -> Option<&'a NmClip> {
+    Some(direction)
+        .filter(|direction| !direction.is_empty())
+        .and_then(|direction| steps_of(clips, hold, stance, direction))
+        .or_else(|| clip_of(clips, hold, stance))
+}
+
 /// Poses put together one after the other, each with its share.
 #[derive(Default)]
 struct Mix {
@@ -277,10 +318,7 @@ pub fn pose_of<'a>(
         let (to, next, turned) = directions(motion.velocity);
         let moving = |stance: &str| {
             let step = |direction: &str| {
-                let clip = Some(direction)
-                    .filter(|direction| !direction.is_empty())
-                    .and_then(|direction| steps_of(clips, hold, stance, direction))
-                    .or_else(|| clip_of(clips, hold, stance))?;
+                let clip = step_clip(clips, hold, stance, direction)?;
                 Some(sample_clip(clip, phase * clip.duration))
             };
             let mut mix = Mix::default();
@@ -637,5 +675,309 @@ mod tests {
         assert!((height(0.0, 0.5, 0.0) - 30.0).abs() < 1e-3);
         assert_eq!(height(0.0, 0.0, 1.0), 60.0);
         assert!((height(0.0, 0.0, 0.5) - 50.0).abs() < 1e-3);
+    }
+
+    fn test_clip(duration: f32, height: f32) -> NmClip {
+        use demosight_assets::animation::{NmTrack, NmTrackSettings};
+        let still = [0.0, 0.0, 0.0, 1.0];
+        NmClip {
+            skeleton: String::new(),
+            frame_count: 1,
+            duration,
+            additive: false,
+            tracks: vec![NmTrack {
+                settings: NmTrackSettings {
+                    translation: [[0.0; 2]; 3],
+                    scale: [1.0; 2],
+                    constant_rotation: still,
+                    rotation_static: false,
+                    translation_static: false,
+                    scale_static: true,
+                },
+                rotations: Some(vec![still]),
+                translations: Some(vec![[0.0, 0.0, height]]),
+                scales: None,
+            }],
+            source_path: String::new(),
+        }
+    }
+
+    fn directional_clips() -> Vec<(&'static str, NmClip)> {
+        vec![
+            ("rifle_idle", test_clip(2.0, 40.0)),
+            ("rifle_idle_crouch", test_clip(2.0, 20.0)),
+            ("rifle_walk", test_clip(1.00, 35.0)),
+            ("rifle_walk_nw", test_clip(0.88, 35.2)),
+            ("rifle_walk_w", test_clip(0.75, 35.4)),
+            ("rifle_walk_sw", test_clip(0.92, 35.6)),
+            ("rifle_walk_s", test_clip(1.15, 35.8)),
+            ("rifle_walk_se", test_clip(0.94, 36.0)),
+            ("rifle_walk_e", test_clip(0.78, 36.2)),
+            ("rifle_walk_ne", test_clip(0.86, 36.4)),
+            ("rifle_run", test_clip(0.70, 30.0)),
+            ("rifle_run_nw", test_clip(0.64, 30.2)),
+            ("rifle_run_w", test_clip(0.55, 30.4)),
+            ("rifle_run_sw", test_clip(0.68, 30.6)),
+            ("rifle_run_s", test_clip(0.84, 30.8)),
+            ("rifle_run_se", test_clip(0.66, 31.0)),
+            ("rifle_run_e", test_clip(0.58, 31.2)),
+            ("rifle_run_ne", test_clip(0.62, 31.4)),
+            ("rifle_crouch", test_clip(1.20, 22.0)),
+            ("rifle_crouch_w", test_clip(0.90, 22.4)),
+            ("rifle_crouch_e", test_clip(0.96, 22.8)),
+            ("rifle_crouch_s", test_clip(1.35, 23.0)),
+            ("pistol_run", test_clip(0.68, 28.0)),
+            ("pistol_run_w", test_clip(0.52, 28.4)),
+        ]
+    }
+
+    fn legacy_step_on<'a>(
+        motion: &Motion,
+        clips: &impl Fn(&str) -> Option<&'a NmClip>,
+        phase: f32,
+        seconds: f32,
+    ) -> f32 {
+        let hold = motion.main_hold();
+        let duration = |stance| clip_of(clips, hold, stance).map_or(1.0, |clip| clip.duration);
+        let between = |a: f32, b: f32, share: f32| a + (b - a) * share;
+        let upright = between(duration("_walk"), duration("_run"), motion.runs());
+        let loop_seconds = between(upright, duration("_crouch"), motion.crouched);
+        let fastest = between(HURRY_SPEED, CROUCH_SPEED, motion.crouched);
+        let hurry = (motion.speed() / fastest).clamp(1.0, 2.0);
+        let next = phase + seconds * hurry / loop_seconds.max(0.05);
+        if next.is_finite() {
+            next.rem_euclid(1.0)
+        } else {
+            phase
+        }
+    }
+
+    #[test]
+    fn forward_step_rate_matches_previous_behavior_exactly() {
+        let clips = directional_clips();
+        let find = |key: &str| {
+            clips
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, clip)| clip)
+        };
+        for (speed, crouched) in [
+            (80.0, 0.0),
+            (136.0, 0.0),
+            (180.0, 0.0),
+            (208.0, 0.0),
+            (225.0, 0.0),
+            (250.0, 0.0),
+            (96.0, 1.0),
+            (140.0, 0.5),
+        ] {
+            let motion = Motion {
+                holds: vec![("rifle", 1.0)],
+                velocity: [speed, 0.0],
+                crouched,
+                airborne: 0.0,
+                airborne_seconds: 0.0,
+            };
+            let before = legacy_step_on(&motion, &find, 0.25, 0.1);
+            let after = motion.step_on(&find, 0.25, 0.1);
+            assert_eq!(
+                after.to_bits(),
+                before.to_bits(),
+                "speed={speed} crouched={crouched}: before={before} after={after}"
+            );
+        }
+    }
+
+    #[test]
+    fn strafe_backward_and_crouch_strafe_use_directional_durations() {
+        let clips = directional_clips();
+        let find = |key: &str| {
+            clips
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, clip)| clip)
+        };
+        let motion = |velocity, crouched| Motion {
+            holds: vec![("rifle", 1.0)],
+            velocity,
+            crouched,
+            airborne: 0.0,
+            airborne_seconds: 0.0,
+        };
+        let dt = 0.05;
+        // Pure left strafe walk (speed = 136 -> pure _walk_w = 0.75s)
+        let left_walk = motion([0.0, 136.0], 0.0);
+        assert!((left_walk.step_on(&find, 0.0, dt) - dt / 0.75).abs() < 1e-6);
+        // Pure right strafe run (speed = 200 <= HURRY_SPEED -> runs = (200-136)/89)
+        let right_mix = motion([0.0, -200.0], 0.0);
+        let r = ((200.0 - WALK_SPEED) / (RUN_SPEED - WALK_SPEED)).clamp(0.0, 1.0);
+        let expected_e = 0.78 + (0.58 - 0.78) * r;
+        assert!((right_mix.step_on(&find, 0.0, dt) - dt / expected_e).abs() < 1e-6);
+        // Pure backward walk (speed = 120 -> pure _walk_s = 1.15s)
+        let back_walk = motion([-120.0, 0.0], 0.0);
+        assert!((back_walk.step_on(&find, 0.0, dt) - dt / 1.15).abs() < 1e-6);
+        // Pure backward run (speed = 225 -> pure _run_s = 0.84s, hurry = 225/208)
+        let back_run = motion([-225.0, 0.0], 0.0);
+        let expected_back_run = dt * (225.0 / HURRY_SPEED) / 0.84;
+        assert!((back_run.step_on(&find, 0.0, dt) - expected_back_run).abs() < 1e-6);
+        // Crouch-strafe left (uses rifle_crouch_w = 0.90s)
+        let crouch_left = motion([0.0, 80.0], 1.0);
+        assert!((crouch_left.step_on(&find, 0.0, dt) - dt / 0.90).abs() < 1e-6);
+        // Crouch-strafe right (uses rifle_crouch_e = 0.96s)
+        let crouch_right = motion([0.0, -80.0], 1.0);
+        assert!((crouch_right.step_on(&find, 0.0, dt) - dt / 0.96).abs() < 1e-6);
+        // Crouch-strafe with missing directional clip falls back to rifle_crouch = 1.20s
+        let crouch_nw = motion([60.0, 60.0], 1.0);
+        assert!((crouch_nw.step_on(&find, 0.0, dt) - dt / 1.20).abs() < 1e-6);
+        // C4 maps to pistol directional clip (pistol_run_w = 0.52s)
+        let c4_left = Motion {
+            holds: vec![("c4", 1.0)],
+            velocity: [0.0, 225.0],
+            crouched: 0.0,
+            airborne: 0.0,
+            airborne_seconds: 0.0,
+        };
+        let expected_c4 = dt * (225.0 / HURRY_SPEED) / 0.52;
+        assert!((c4_left.step_on(&find, 0.0, dt) - expected_c4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn diagonal_durations_and_poses_blend_smoothly_across_full_circle() {
+        let clips = directional_clips();
+        let find = |key: &str| {
+            clips
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, clip)| clip)
+        };
+        let speed = 136.0;
+        let sample_loop = |deg: f32| {
+            let rad = deg.to_radians();
+            let motion = Motion {
+                holds: vec![("rifle", 1.0)],
+                velocity: [speed * rad.cos(), speed * rad.sin()],
+                crouched: 0.0,
+                airborne: 0.0,
+                airborne_seconds: 0.0,
+            };
+            motion.loop_seconds(&find)
+        };
+        // Exact midpoint between forward (1.00) and nw (0.88) at 22.5°
+        assert!((sample_loop(22.5) - 0.94).abs() < 1e-5);
+        // Exact midpoint between nw (0.88) and w (0.75) at 67.5°
+        assert!((sample_loop(67.5) - 0.815).abs() < 1e-5);
+        // Wraparound midpoint between ne (0.86) and forward (1.00) at 337.5°
+        assert!((sample_loop(337.5) - 0.93).abs() < 1e-5);
+        // Continuity around all 360° including 0°/360° and 45° boundaries (0.25° steps)
+        let loops: Vec<f32> = (0..=1440).map(|i| sample_loop(i as f32 * 0.25)).collect();
+        let max_loop_step = loops
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_loop_step < 0.002,
+            "loop duration jumped by {max_loop_step}"
+        );
+        // Pose height continuity around all 360°
+        let heights: Vec<f32> = (0..=1440)
+            .map(|i| {
+                let rad = (i as f32 * 0.25).to_radians();
+                let motion = Motion {
+                    holds: vec![("rifle", 1.0)],
+                    velocity: [speed * rad.cos(), speed * rad.sin()],
+                    crouched: 0.0,
+                    airborne: 0.0,
+                    airborne_seconds: 0.0,
+                };
+                pose_of(&find, &motion, 0.5, 0.0).unwrap().translations[0][2]
+            })
+            .collect();
+        let max_pose_step = heights
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        // Steepest adjacent pair is rifle_walk_ne (36.4) -> rifle_walk (35.0): 1.4 / 180 ≈ 0.00778
+        assert!(
+            max_pose_step < 0.009,
+            "pose height jumped by {max_pose_step}"
+        );
+        // Speed threshold continuity across WALK_SPEED (136) and RUN_SPEED (225)
+        let speed_heights: Vec<f32> = (0..=300)
+            .map(|s| {
+                let motion = Motion {
+                    holds: vec![("rifle", 1.0)],
+                    velocity: [0.0, s as f32],
+                    crouched: 0.0,
+                    airborne: 0.0,
+                    airborne_seconds: 0.0,
+                };
+                pose_of(&find, &motion, 0.5, 0.0).unwrap().translations[0][2]
+            })
+            .collect();
+        let max_speed_step = speed_heights
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(
+            max_speed_step < 0.1,
+            "pose height jumped across speed threshold by {max_speed_step}"
+        );
+    }
+
+    #[test]
+    fn zero_slow_and_non_finite_velocities_and_durations_are_safe() {
+        assert_eq!(directions([0.0, 0.0]), ("", "", 0.0));
+        assert_eq!(directions([-0.0, -0.0]), ("", "", 0.0));
+        assert_eq!(directions([f32::NAN, 100.0]), ("", "", 0.0));
+        assert_eq!(directions([100.0, f32::NAN]), ("", "", 0.0));
+        assert_eq!(directions([f32::INFINITY, 0.0]), ("", "", 0.0));
+        assert_eq!(
+            directions([f32::NEG_INFINITY, f32::INFINITY]),
+            ("", "", 0.0)
+        );
+        // Near 360°/0° wraparound never panics or yields out-of-range weights
+        for v in [[100.0, -1e-20], [100.0, -1e-4], [100.0, 1e-4]] {
+            let (_, _, share) = directions(v);
+            assert!(share.is_finite() && (0.0..1.0).contains(&share));
+        }
+
+        let mut clips = directional_clips();
+        clips.push(("knife_walk_w", test_clip(0.0, 35.0)));
+        clips.push(("knife_walk", test_clip(0.95, 35.0)));
+        clips.push(("knife_run_w", test_clip(f32::NAN, 30.0)));
+        let find = |key: &str| {
+            clips
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, clip)| clip)
+        };
+        for velocity in [
+            [0.0, 0.0],
+            [0.01, -0.01],
+            [f32::NAN, 0.0],
+            [f32::INFINITY, 50.0],
+        ] {
+            let motion = Motion {
+                holds: vec![("rifle", 1.0)],
+                velocity,
+                crouched: 0.0,
+                airborne: 0.0,
+                airborne_seconds: 0.0,
+            };
+            assert!(motion.speed().is_finite());
+            let phase = motion.step_on(&find, 0.3, 0.05);
+            assert!(phase.is_finite() && (0.0..=1.0).contains(&phase));
+            let pose = pose_of(&find, &motion, phase, 0.2).unwrap();
+            assert!(pose.translations[0][2].is_finite());
+        }
+        // Corrupt zero/NaN directional clips fall back to 1.0 instead of poisoning phase
+        let corrupt = Motion {
+            holds: vec![("knife", 1.0)],
+            velocity: [0.0, 136.0],
+            crouched: 0.0,
+            airborne: 0.0,
+            airborne_seconds: 0.0,
+        };
+        assert!((corrupt.step_on(&find, 0.0, 0.1) - 0.1).abs() < 1e-6);
     }
 }
