@@ -1,6 +1,7 @@
 //! The table of the match. Every number opens the moments behind it.
 
-use super::data::{BuyKind, Metric, PlayerStats, StatMoment};
+use super::data::{BuyKind, Metric, PlayerStats, ReviewMatch, StatMoment};
+use super::names::map_label;
 use super::paint::{Canvas, Choice, on_baseline, put, radius};
 use super::panel::{ROUND, remark};
 use super::places::spaced;
@@ -60,9 +61,73 @@ fn side_words(metric: Metric, stats: &PlayerStats, throws: usize) -> String {
     }
 }
 
+/// Format the match or single-round summary table as neat, shareable plain text.
+pub fn summary_text(game: &ReviewMatch, map: &str, only: Option<usize>) -> String {
+    let shown = match only {
+        Some(index) => game.rounds.get(index),
+        None => game.rounds.last(),
+    };
+    let [ours, theirs] = shown.map_or([0, 0], |round| round.score);
+    let scope = match only {
+        Some(index) => {
+            let number = game
+                .rounds
+                .get(index)
+                .map_or(index as i32 + 1, |round| round.number);
+            format!("第 {number} 回合")
+        }
+        None => "整场".to_string(),
+    };
+    let mut lines = vec![format!("{} {ours}:{theirs}（{scope}）", map_label(map))];
+    let stats = game.stats(only);
+    let score = [ours, theirs];
+    for team in 0..2 {
+        lines.push(String::new());
+        lines.push(format!("{}（{}）", game.team_names[team], score[team]));
+        for (player, st) in stats.iter().enumerate() {
+            if game.players[player].team != team {
+                continue;
+            }
+            lines.push(format!(
+                "{}  {}/{}/{}  ADR {}  KAST {}%  首杀/首死 {}/{}  补枪/被补 {}/{}  残局 {}/{}  闪敌 {}({:.0}秒)  闪友 {}({:.0}秒)",
+                game.players[player].name,
+                st.kills,
+                st.deaths,
+                st.assists,
+                st.damage_per_round,
+                st.taking_part_percent,
+                st.opening_kills,
+                st.opening_deaths,
+                st.trades,
+                st.traded,
+                st.clutches_won,
+                st.clutches,
+                st.flashed,
+                st.flash_seconds,
+                st.flashed_teammates,
+                st.flash_teammate_seconds,
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
 impl DemoSightApp {
     fn summary_round(&self, f: &Frame<'_>) -> Option<usize> {
         self.review.summary_of_round.then_some(f.index)
+    }
+
+    fn copy_summary(&mut self, game: &ReviewMatch, only: Option<usize>) {
+        let map = self
+            .demo
+            .as_ref()
+            .map(|demo| demo.map_name.as_str())
+            .unwrap_or(self.notes.map_name.as_str());
+        let text = summary_text(game, map, only);
+        match demosight_platform::copy_text(&text) {
+            Ok(()) => self.review.say("战绩已复制"),
+            Err(error) => self.review.say(format!("战绩没有复制：{error}")),
+        }
     }
 
     pub fn draw_summary(&mut self, c: &mut Canvas<'_>, f: &Frame<'_>) {
@@ -160,6 +225,16 @@ impl DemoSightApp {
                 .map(|item| super::screen::width_of(c, &item.label, text(13.0, theme::TEXT)) + 22.0)
                 .sum::<f32>();
         let at = pos2(rect.right() - width - 4.0, middle - 17.0);
+        let copy_label = "复制战绩";
+        let copy_width = super::screen::width_of(c, copy_label, text(13.5, theme::second())) + 28.0;
+        let copy_rect = Rect::from_min_size(
+            pos2(at.x - 12.0 - copy_width, middle - 17.0),
+            vec2(copy_width, 34.0),
+        );
+        if c.quiet_button(copy_rect, copy_label).clicked() {
+            let only = self.summary_round(f);
+            self.copy_summary(f.game, only);
+        }
         if let (Some(pressed), _) = c.choices("scope", at, &items) {
             self.review.summary_of_round = pressed == 1;
             self.review.cell = None;
@@ -514,6 +589,204 @@ mod tests {
         assert_eq!(
             side_words(Metric::UtilityDamage, &stats, 2),
             "道具伤害 2 颗道具"
+        );
+    }
+
+    fn sample_game() -> ReviewMatch {
+        use super::super::data::{
+            Blinded, Clutch, Kill, LINEUP, ReviewPlayer, ReviewRound, TEAM_SIZE, Throw, ThrowHit,
+            ThrowKind,
+        };
+        use demosight_domain::{PlayerId, Team, WorldPoint};
+
+        let players: Vec<ReviewPlayer> = (0..LINEUP)
+            .map(|i| ReviewPlayer {
+                id: PlayerId::canonical(Some(1000 + i as u64), None),
+                name: format!("选手{}", i + 1),
+                team: i / TEAM_SIZE,
+            })
+            .collect();
+        let mut r1_damage = vec![0; LINEUP];
+        r1_damage[0] = 120;
+        r1_damage[5] = 80;
+        let r1 = ReviewRound {
+            number: 1,
+            opened: 1000,
+            start: 1640,
+            live: 2000,
+            end: 6000,
+            seconds: 115.0,
+            off: 6400,
+            sides: [Team::Terrorist, Team::CounterTerrorist],
+            winner: Some(0),
+            score: [1, 0],
+            lineup: std::array::from_fn(Some),
+            kills: vec![Kill {
+                tick: 2500,
+                attacker: Some(0),
+                victim: 5,
+                assister: Some(1),
+                weapon: "AK-47".into(),
+                headshot: true,
+                tags: Vec::new(),
+                opening: true,
+                trade: false,
+                traded: false,
+                metres: Some(12.0),
+                damage_back: 0,
+                victim_blind: false,
+                by_opponent: true,
+            }],
+            bombs: Vec::new(),
+            clutches: vec![Clutch {
+                tick: 2600,
+                player: 0,
+                opponents: 1,
+                won: true,
+            }],
+            damage: r1_damage,
+            utility_damage: vec![0; LINEUP],
+            equipment: [4000, 4000],
+            pistol: true,
+        };
+        let mut r2_damage = vec![0; LINEUP];
+        r2_damage[0] = 60;
+        r2_damage[5] = 100;
+        let r2 = ReviewRound {
+            number: 2,
+            opened: 7000,
+            start: 7640,
+            live: 8000,
+            end: 12000,
+            seconds: 115.0,
+            off: 12400,
+            sides: [Team::Terrorist, Team::CounterTerrorist],
+            winner: Some(1),
+            score: [1, 1],
+            lineup: std::array::from_fn(Some),
+            kills: vec![
+                Kill {
+                    tick: 8500,
+                    attacker: Some(5),
+                    victim: 0,
+                    assister: None,
+                    weapon: "USP-S".into(),
+                    headshot: true,
+                    tags: Vec::new(),
+                    opening: true,
+                    trade: false,
+                    traded: true,
+                    metres: Some(10.0),
+                    damage_back: 0,
+                    victim_blind: false,
+                    by_opponent: true,
+                },
+                Kill {
+                    tick: 8600,
+                    attacker: Some(1),
+                    victim: 5,
+                    assister: None,
+                    weapon: "Glock-18".into(),
+                    headshot: false,
+                    tags: Vec::new(),
+                    opening: false,
+                    trade: true,
+                    traded: false,
+                    metres: Some(5.0),
+                    damage_back: 0,
+                    victim_blind: false,
+                    by_opponent: true,
+                },
+            ],
+            bombs: Vec::new(),
+            clutches: Vec::new(),
+            damage: r2_damage,
+            utility_damage: vec![0; LINEUP],
+            equipment: [10000, 8000],
+            pistol: false,
+        };
+        ReviewMatch {
+            tick_rate: 64.0,
+            team_names: ["甲队".into(), "乙队".into()],
+            players,
+            rounds: vec![r1, r2],
+            throws: vec![Throw {
+                kind: ThrowKind::Flash,
+                player: Some(0),
+                round: 0,
+                start: 2100,
+                land: 2300,
+                end: 2300,
+                path: Vec::new(),
+                at: WorldPoint::new(100.0, 100.0, 0.0),
+                flames: Vec::new(),
+                hits: vec![
+                    ThrowHit {
+                        player: 5,
+                        amount: 2.4,
+                    },
+                    ThrowHit {
+                        player: 1,
+                        amount: 1.8,
+                    },
+                ],
+            }],
+            blinds: vec![
+                Blinded {
+                    tick: 2300,
+                    player: 5,
+                    by: Some(0),
+                    seconds: 2.4,
+                },
+                Blinded {
+                    tick: 2300,
+                    player: 1,
+                    by: Some(0),
+                    seconds: 1.8,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn summary_text_formats_full_match() {
+        let game = sample_game();
+        let out = summary_text(&game, "de_mirage", None);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "Mirage 1:1（整场）");
+        assert!(lines.contains(&"甲队（1）"));
+        assert!(lines.contains(&"乙队（1）"));
+        assert!(
+            out.contains(
+                "选手1  1/1/0  ADR 90  KAST 100%  首杀/首死 1/1  补枪/被补 0/1  残局 1/1  闪敌 1(2秒)  闪友 1(2秒)"
+            ),
+            "unexpected full match summary:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "选手2  1/0/1  ADR 0  KAST 100%  首杀/首死 0/0  补枪/被补 1/0  残局 0/0  闪敌 0(0秒)  闪友 0(0秒)"
+            ),
+            "unexpected teammate line:\n{out}"
+        );
+    }
+
+    #[test]
+    fn summary_text_formats_single_round() {
+        let game = sample_game();
+        let out = summary_text(&game, "de_mirage", Some(0));
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "Mirage 1:0（第 1 回合）");
+        assert!(
+            out.contains(
+                "选手1  1/0/0  ADR 120  KAST 100%  首杀/首死 1/0  补枪/被补 0/0  残局 1/1  闪敌 1(2秒)  闪友 1(2秒)"
+            ),
+            "unexpected round 1 summary:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "选手6  0/1/0  ADR 80  KAST 0%  首杀/首死 0/1  补枪/被补 0/0  残局 0/0  闪敌 0(0秒)  闪友 0(0秒)"
+            ),
+            "unexpected opponent line:\n{out}"
         );
     }
 }
