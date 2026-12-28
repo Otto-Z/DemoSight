@@ -34,12 +34,19 @@ impl FileKind {
 
 /// Ask for an existing file. `None` when the person cancels.
 pub fn choose_file(title: &str, kind: FileKind) -> Option<PathBuf> {
-    ask(title, kind, None)
+    ask(title, kind, None, false)
 }
 
 /// Ask where to write a file, suggesting a name.
 pub fn choose_new_file(title: &str, kind: FileKind, name: &str) -> Option<PathBuf> {
-    ask(title, kind, Some(name))
+    ask(title, kind, Some(name), true)
+}
+
+/// Ask which folder to save a series of videos into, using a save dialog pre-filled with the
+/// first file's name so the modern Explorer picker is shown without an overwrite prompt.
+pub fn choose_save_folder(title: &str, sample_name: &str) -> Option<PathBuf> {
+    let chosen = ask(title, FileKind::Video, Some(sample_name), false)?;
+    chosen.parent().map(Path::to_path_buf)
 }
 
 /// Show a file in the system's file manager, without waiting for that.
@@ -59,7 +66,12 @@ pub fn show_in_folder(_path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn ask(title: &str, kind: FileKind, new_name: Option<&str>) -> Option<PathBuf> {
+fn ask(
+    title: &str,
+    kind: FileKind,
+    new_name: Option<&str>,
+    prompt_overwrite: bool,
+) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY,
@@ -91,7 +103,12 @@ fn ask(title: &str, kind: FileKind, new_name: Option<&str>) -> Option<PathBuf> {
     // the length of the buffer that the call writes to.
     let chosen = unsafe {
         if new_name.is_some() {
-            request.Flags = common | OFN_OVERWRITEPROMPT;
+            request.Flags = common
+                | if prompt_overwrite {
+                    OFN_OVERWRITEPROMPT
+                } else {
+                    0
+                };
             GetSaveFileNameW(&mut request)
         } else {
             request.Flags = common | OFN_FILEMUSTEXIST;
@@ -106,6 +123,11 @@ fn ask(title: &str, kind: FileKind, new_name: Option<&str>) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn ask(_title: &str, _kind: FileKind, _new_name: Option<&str>) -> Option<PathBuf> {
+fn ask(
+    _title: &str,
+    _kind: FileKind,
+    _new_name: Option<&str>,
+    _prompt_overwrite: bool,
+) -> Option<PathBuf> {
     None
 }

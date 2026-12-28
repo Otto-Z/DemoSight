@@ -170,6 +170,192 @@ impl Drop for ClipExportJob {
     }
 }
 
+/// Progress of a multi-file batch export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipBatchProgress {
+    /// 1-based index of the segment currently being exported.
+    pub current: usize,
+    pub total: usize,
+    pub file_name: String,
+    pub step: ClipProgress,
+}
+
+/// Result of a multi-file batch export.
+#[derive(Debug, Clone)]
+pub struct ClipBatchSummary {
+    pub dir: PathBuf,
+    pub files: Vec<ClipSummary>,
+    pub cancelled: bool,
+}
+
+impl ClipBatchSummary {
+    pub fn total_seconds(&self) -> f64 {
+        self.files.iter().map(|file| file.seconds).sum()
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.bytes).sum()
+    }
+}
+
+/// Exports several segments in sequence on a single background thread while reusing one
+/// [`ClipSession`] (so the demo, map, and GPU resources are loaded only once).
+pub struct ClipBatchExportJob {
+    state: Arc<BatchJobState>,
+    result: Receiver<Result<ClipBatchSummary>>,
+}
+
+struct BatchJobState {
+    progress: Mutex<ClipBatchProgress>,
+    cancelled: AtomicBool,
+}
+
+impl ClipBatchExportJob {
+    pub fn start(
+        source: ClipSource,
+        dir: PathBuf,
+        requests: Vec<ClipRequest>,
+    ) -> std::io::Result<Self> {
+        let total = requests.len();
+        let first_name = requests
+            .first()
+            .and_then(|req| req.output.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let state = Arc::new(BatchJobState {
+            progress: Mutex::new(ClipBatchProgress {
+                current: usize::from(total > 0),
+                total,
+                file_name: first_name,
+                step: ClipProgress::Preparing,
+            }),
+            cancelled: AtomicBool::new(false),
+        });
+        let (sender, result) = channel();
+        let shared = state.clone();
+        std::thread::Builder::new()
+            .name("clip-batch-export".into())
+            .stack_size(16 << 20)
+            .spawn(move || {
+                let outcome = run_batch_export(source, dir, requests, &shared);
+                if let Err(error) = &outcome {
+                    tracing::warn!(%error, "clip batch export ended without finishing");
+                }
+                let _ = sender.send(outcome);
+            })?;
+        Ok(Self { state, result })
+    }
+
+    pub fn progress(&self) -> ClipBatchProgress {
+        self.state
+            .progress
+            .lock()
+            .map(|progress| progress.clone())
+            .unwrap_or_else(|_| ClipBatchProgress {
+                current: 0,
+                total: 0,
+                file_name: String::new(),
+                step: ClipProgress::Preparing,
+            })
+    }
+
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// The outcome, once and only once.
+    pub fn finished(&self) -> Option<Result<ClipBatchSummary>> {
+        match self.result.try_recv() {
+            Ok(outcome) => Some(outcome),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err(ClipExportError::Load("导出意外停止".into())))
+            }
+        }
+    }
+}
+
+impl Drop for ClipBatchExportJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn run_batch_export(
+    source: ClipSource,
+    dir: PathBuf,
+    requests: Vec<ClipRequest>,
+    shared: &BatchJobState,
+) -> Result<ClipBatchSummary> {
+    let total = requests.len();
+    let update = |current: usize, file_name: &str, step: ClipProgress| -> bool {
+        if let Ok(mut progress) = shared.progress.lock() {
+            progress.current = current;
+            progress.total = total;
+            progress.file_name.clear();
+            progress.file_name.push_str(file_name);
+            progress.step = step;
+        }
+        !shared.cancelled.load(Ordering::Relaxed)
+    };
+    if requests.is_empty() {
+        return Ok(ClipBatchSummary {
+            dir,
+            files: Vec::new(),
+            cancelled: false,
+        });
+    }
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| ClipExportError::Load(format!("无法创建输出文件夹：{error}")))?;
+    let first_name = requests[0]
+        .output
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut init_report = |step: ClipProgress| update(1, &first_name, step);
+    let mut session = ClipSession::from_player(source, &mut init_report)?;
+    let mut done = Vec::with_capacity(total);
+    for (index, request) in requests.iter().enumerate() {
+        let name = request
+            .output
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if shared.cancelled.load(Ordering::Relaxed) {
+            return if done.is_empty() {
+                Err(ClipExportError::Cancelled)
+            } else {
+                Ok(ClipBatchSummary {
+                    dir,
+                    files: done,
+                    cancelled: true,
+                })
+            };
+        }
+        let mut step_report = |step: ClipProgress| update(index + 1, &name, step);
+        match session.export(request, &mut step_report) {
+            Ok(summary) => done.push(summary),
+            Err(ClipExportError::Cancelled) => {
+                return if done.is_empty() {
+                    Err(ClipExportError::Cancelled)
+                } else {
+                    Ok(ClipBatchSummary {
+                        dir,
+                        files: done,
+                        cancelled: true,
+                    })
+                };
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(ClipBatchSummary {
+        dir,
+        files: done,
+        cancelled: false,
+    })
+}
+
 /// What the player on screen has loaded, for an export to use as well.
 pub struct ClipSource {
     demo: LoadedDemo,
