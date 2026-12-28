@@ -1302,4 +1302,91 @@ mod tests {
         bad_magic[0] = b'X';
         assert!(decode_map_cache(&bad_magic, &key.cache_key_string()).is_err());
     }
+
+    #[test]
+    fn malformed_headers_versions_truncations_and_corrupt_indices_return_err() {
+        let mut scene = sample_scene();
+        scene.collision = crate::collision::CollisionScene {
+            vertices: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
+            triangles: vec![[0, 1, 2]],
+            triangle_attributes: vec![0],
+            attributes: vec![crate::collision::CollisionAttribute {
+                group: "default".into(),
+                interacts_as: vec![],
+                solid: true,
+            }],
+            mesh_count: 1,
+            source: Some("maps/de_test/world_physics.vmdl_c".into()),
+            ..Default::default()
+        };
+        let key = sample_key();
+        let expected = key.cache_key_string();
+        let valid = encode_map_cache_with_key(&scene, &key).unwrap();
+        let header_len = u32::from_le_bytes([valid[12], valid[13], valid[14], valid[15]]) as usize;
+        let payload_start = 16 + header_len;
+
+        // 1. Bad magic and short buffers.
+        for cut in [0usize, 4, 8, 15, 16, payload_start - 1, payload_start] {
+            assert!(
+                decode_map_cache(&valid[..cut], &expected).is_err(),
+                "expected Err for truncation at {cut}"
+            );
+        }
+        let mut bad_magic = valid.clone();
+        bad_magic[0..8].copy_from_slice(b"NOTAMAP!");
+        assert!(decode_map_cache(&bad_magic, &expected).is_err());
+
+        // 2. Mismatched format version in fixed header.
+        for wrong in [
+            0u32,
+            MAP_CACHE_FORMAT_VERSION - 1,
+            MAP_CACHE_FORMAT_VERSION + 1,
+        ] {
+            let mut bad_ver = valid.clone();
+            bad_ver[8..12].copy_from_slice(&wrong.to_le_bytes());
+            assert!(
+                decode_map_cache(&bad_ver, &expected).is_err(),
+                "expected Err for version {wrong}"
+            );
+        }
+
+        // 3. Invalid header lengths (0, > MAX_HEADER_BYTES, past EOF).
+        for bad_len in [0u32, (MAX_HEADER_BYTES + 1) as u32, u32::MAX] {
+            let mut bad_hdr = valid.clone();
+            bad_hdr[12..16].copy_from_slice(&bad_len.to_le_bytes());
+            assert!(
+                decode_map_cache(&bad_hdr, &expected).is_err(),
+                "expected Err for header_len {bad_len}"
+            );
+        }
+
+        // 4. Corrupt header JSON and mismatched key/format_version inside JSON header.
+        let mut corrupt_json = valid.clone();
+        corrupt_json[16] = b'{';
+        corrupt_json[17] = b'!';
+        assert!(decode_map_cache(&corrupt_json, &expected).is_err());
+
+        // 5. Corrupt mesh vertex index encoded in a valid cache envelope.
+        let mut bad_mesh_idx = scene.clone();
+        bad_mesh_idx.static_meshes[0].indices[0] = 999;
+        let bad_mesh_bytes = encode_map_cache_with_key(&bad_mesh_idx, &key).unwrap();
+        assert!(decode_map_cache(&bad_mesh_bytes, &expected).is_err());
+
+        // 6. Corrupt collision triangle index encoded in a valid cache envelope.
+        let mut bad_col_idx = scene.clone();
+        bad_col_idx.collision.triangles[0] = [0, 1, 999];
+        let bad_col_bytes = encode_map_cache_with_key(&bad_col_idx, &key).unwrap();
+        assert!(decode_map_cache(&bad_col_bytes, &expected).is_err());
+
+        // 7. Corrupt collision attribute index encoded in a valid cache envelope.
+        let mut bad_attr_idx = scene;
+        bad_attr_idx.collision.triangle_attributes[0] = 999;
+        let bad_attr_bytes = encode_map_cache_with_key(&bad_attr_idx, &key).unwrap();
+        assert!(decode_map_cache(&bad_attr_bytes, &expected).is_err());
+
+        // 8. Corrupt zstd payload bytes.
+        let mut bad_payload = valid;
+        bad_payload[payload_start] ^= 0xff;
+        assert!(decode_map_cache(&bad_payload, &expected).is_err());
+    }
 }

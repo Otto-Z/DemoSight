@@ -1406,3 +1406,111 @@ fn real_demo_equipment_value_matches_round_economy_when_sample_present() {
     }
     assert!(checked > 0, "expected at least one round economy check");
 }
+
+#[test]
+fn dscache_rejects_bad_magic_truncated_header_wrong_version_and_corrupt_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("sample.dem");
+    std::fs::write(&source, b"fake-demo-bytes").unwrap();
+    let options = cache::CacheOptions::with_dir(dir.path().join("cache"));
+    let key = cache::CacheKey::from_source(&source, cache::CACHE_FORMAT_VERSION).unwrap();
+    let rows = synthetic_rows(2, 1);
+    let store = tickstore::TickStoreBuilder::from_rows(0, 1, 64.0, rows).store;
+    let payload = cache::CachedDocument {
+        summary: DemoSummary::default(),
+        events: events::BuiltEvents::default(),
+        rounds: vec![],
+        players: vec![],
+        smokes: vec![],
+        fires: vec![],
+        grenades: vec![],
+        tick_store: store,
+        hud_store: hudstore::HudStore::default(),
+        hud_scoreboard: Vec::new(),
+        diagnostics: vec![],
+        build_diagnostics: tickstore::BuildDiagnostics {
+            missing_ticks: 0,
+            duplicate_tick_rows: 0,
+            out_of_range_rows: 0,
+            derived_velocity: false,
+            memory_bytes: 0,
+            build_wall_ms: 0,
+            tick_rate_source: fields::TickRateSource::DemoHeader,
+        },
+        event_counts: std::collections::BTreeMap::new(),
+    };
+    let valid = cache::encode_cache(&key, &payload).unwrap();
+    let header_len = 8 + 4 + 8 + 16 + 32 + 8 + 32;
+    assert!(valid.len() > header_len);
+
+    // 1. Truncated headers (empty, partial magic, 1 byte short, header with no payload).
+    for cut in [0usize, 4, 8, header_len - 1, header_len] {
+        let err = cache::decode_cache(&key, &valid[..cut]).unwrap_err();
+        assert!(!err.is_empty(), "expected error for cut={cut}");
+    }
+
+    // 2. Bad magic.
+    let mut bad_magic = valid.clone();
+    bad_magic[0..8].copy_from_slice(b"BADMAGIC");
+    assert!(cache::decode_cache(&key, &bad_magic).is_err());
+
+    // 3. Wrong format version (0, -1, +1).
+    for wrong in [
+        0u32,
+        cache::CACHE_FORMAT_VERSION - 1,
+        cache::CACHE_FORMAT_VERSION + 1,
+    ] {
+        let mut wrong_ver = valid.clone();
+        wrong_ver[8..12].copy_from_slice(&wrong.to_le_bytes());
+        assert!(
+            cache::decode_cache(&key, &wrong_ver).is_err(),
+            "expected error for version {wrong}"
+        );
+    }
+
+    // 4. Declared payload length exceeding MAX_PAYLOAD_BYTES.
+    let len_offset = 8 + 4 + 8 + 16 + 32;
+    let mut huge_len = valid.clone();
+    huge_len[len_offset..len_offset + 8]
+        .copy_from_slice(&(cache::MAX_PAYLOAD_BYTES + 1).to_le_bytes());
+    assert!(cache::decode_cache(&key, &huge_len).is_err());
+
+    // 5. Corrupt compressed payload bytes and checksum mismatch.
+    let mut bad_zstd = valid.clone();
+    bad_zstd[header_len] ^= 0xff;
+    assert!(cache::decode_cache(&key, &bad_zstd).is_err());
+    let mut bad_tail = valid.clone();
+    let last = bad_tail.len() - 1;
+    bad_tail[last] ^= 0x55;
+    assert!(cache::decode_cache(&key, &bad_tail).is_err());
+
+    // 6. On-disk load_cache treats each corrupt file as CorruptRebuilt and removes it.
+    let cache_path = cache::cache_path_for(&options, &key);
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    for (label, bytes) in [
+        ("empty", &[][..]),
+        ("bad_magic", &bad_magic[..]),
+        ("truncated_header", &valid[..header_len - 1]),
+        ("corrupt_payload", &bad_tail[..]),
+    ] {
+        std::fs::write(&cache_path, bytes).unwrap();
+        let (status, diag) = cache::load_cache(&options, &source, &key);
+        assert!(
+            matches!(status, cache::CacheLoad::CorruptRebuilt),
+            "{label}: unexpected {status:?}"
+        );
+        assert!(diag.is_some(), "{label}: expected diagnostic");
+        assert!(!cache_path.exists(), "{label}: corrupt file not removed");
+    }
+}
+
+#[test]
+fn nonexistent_demo_path_with_cache_options_returns_io_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("does-not-exist.dem");
+    let options = crate::OpenOptions::with_cache(cache::CacheOptions::with_dir(dir.path()));
+    match DemoDocument::open_with_options(&missing, options) {
+        Ok(_) => panic!("expected error for missing demo"),
+        Err(err) => assert!(matches!(err, DemoError::Io { .. }), "got {err:?}"),
+    }
+}
