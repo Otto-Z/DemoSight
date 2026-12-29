@@ -202,6 +202,7 @@ impl HudStore {
                 .iter()
                 .rev()
                 .find(|(history_tick, _)| *history_tick <= tick)
+                .or_else(|| column.crosshair_history.first())
                 .map(|(_, code)| code.clone()),
             mvp_count: (column.mvps[row] != u32::MAX).then_some(column.mvps[row]),
         })
@@ -215,6 +216,7 @@ impl HudStore {
             .iter()
             .rev()
             .find(|(history_tick, _)| *history_tick <= tick)
+            .or_else(|| column.crosshair_history.first())
             .map(|(_, code)| code.as_str())
     }
 

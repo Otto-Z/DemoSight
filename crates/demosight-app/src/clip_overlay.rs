@@ -246,11 +246,9 @@ fn weapon_label(name: &str) -> String {
 }
 
 fn paint_crosshair(painter: &egui::Painter, rect: Rect, crosshair: Option<&CrosshairModel>) {
-    let Some(crosshair) = crosshair else {
-        painter.circle_filled(rect.center(), 1.6, TEXT);
-        return;
-    };
-    crate::hud::paint_crosshair_at(painter, rect, rect.center(), &crosshair.spec);
+    let fallback = crate::sight::default_fallback_crosshair();
+    let spec = crosshair.map_or(&fallback, |c| &c.spec);
+    crate::hud::paint_crosshair_at(painter, rect, rect.center(), spec);
 }
 
 #[cfg(test)]
