@@ -90,6 +90,10 @@ fn arrival(neighbours: [f32; 3]) -> f32 {
     distance
 }
 
+/// Gravity bias for downward (-Z) smoke propagation so clouds hug ledges and settle naturally
+/// onto floors below without changing horizontal dome geometry.
+const GRAVITY_DOWN_BIAS: f32 = 0.88;
+
 impl SmokeShape {
     /// The cloud of a grenade that went off at `position`. `is_blocked` tells whether something
     /// solid lies between two points.
@@ -159,7 +163,11 @@ impl SmokeShape {
                         nearest[direction.0] = nearest[direction.0].min(found[from]);
                     }
                 }
-                let distance = arrival(nearest);
+                let mut distance = arrival(nearest);
+                // Moving straight down (-Z) from the cell above receives a slight gravity bias.
+                if direction == (2, -1) {
+                    distance *= GRAVITY_DOWN_BIAS;
+                }
                 if distance < found[there] {
                     found[there] = distance;
                     next.push(Next {
@@ -201,6 +209,10 @@ pub struct SmokeVisual {
     pub density: f32,
     /// Its age in seconds, which moves the smoke in it.
     pub age: f32,
+    /// Subtle side tint (T warm grey, CT cool blue-grey, neutral default).
+    pub tint: [f32; 3],
+    /// Optional HE grenade blast carve sphere in map space: `[x, y, z, radius]`.
+    pub cut: [f32; 4],
 }
 
 #[repr(C)]
@@ -211,10 +223,15 @@ struct Instance {
     density: f32,
     age: f32,
     slot: f32,
+    _pad: f32,
+    tint: [f32; 3],
+    cut_radius: f32,
+    cut_center: [f32; 3],
+    _pad2: f32,
 }
 
-const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 2] =
-    wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x3];
+const INSTANCE_ATTRIBUTES: [wgpu::VertexAttribute; 4] =
+    wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4];
 
 const SHADER: &str = r#"
 struct Camera { view_proj: mat4x4<f32>, eye: vec4<f32>, light_dir: vec4<f32>, ambient: vec4<f32>, inv_view_proj: mat4x4<f32>, sun_view_proj: mat4x4<f32>, sun_color: vec4<f32> };
@@ -225,8 +242,8 @@ struct Camera { view_proj: mat4x4<f32>, eye: vec4<f32>, light_dir: vec4<f32>, am
 const SIDE: f32 = 32.0;
 const SIZE: f32 = 512.0;
 const SLOTS: f32 = 16.0;
-struct VsIn { @builtin(vertex_index) vertex: u32, @location(0) origin_grown: vec4<f32>, @location(1) density_age_slot: vec3<f32> };
-struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) @interpolate(flat) origin_grown: vec4<f32>, @location(2) @interpolate(flat) density_age_slot: vec3<f32> };
+struct VsIn { @builtin(vertex_index) vertex: u32, @location(0) origin_grown: vec4<f32>, @location(1) density_age_slot: vec4<f32>, @location(2) tint_cut_r: vec4<f32>, @location(3) cut_pos: vec4<f32> };
+struct VsOut { @builtin(position) clip: vec4<f32>, @location(0) world: vec3<f32>, @location(1) @interpolate(flat) origin_grown: vec4<f32>, @location(2) @interpolate(flat) density_age_slot: vec4<f32>, @location(3) @interpolate(flat) tint_cut_r: vec4<f32>, @location(4) @interpolate(flat) cut_pos: vec4<f32> };
 // The map has Z up, the picture Y.
 fn to_map(p: vec3<f32>) -> vec3<f32> { return vec3<f32>(p.x, -p.z, p.y); }
 fn to_view(p: vec3<f32>) -> vec3<f32> { return vec3<f32>(p.x, p.z, -p.y); }
@@ -246,7 +263,7 @@ fn seen_by(square: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
   if (axis == 1u) { corner = corner.zxy; }
   if (axis == 2u) { corner = corner.yzx; }
   let world = to_view(in.origin_grown.xyz + corner * SIZE);
-  return VsOut(cam.view_proj * vec4<f32>(world, 1.0), world, in.origin_grown, in.density_age_slot);
+  return VsOut(cam.view_proj * vec4<f32>(world, 1.0), world, in.origin_grown, in.density_age_slot, in.tint_cut_r, in.cut_pos);
 }
 fn hash(p: vec3<f32>) -> f32 {
   var q = fract(p * 0.1031);
@@ -301,8 +318,12 @@ fn reach(at: vec3<f32>, slot: f32) -> f32 {
   // out when they are spread.
   let turn = vec2<i32>(in.clip.xy) & vec2<i32>(1);
   let shift = (f32((turn.x ^ turn.y) * 2 + turn.y) + 0.5) / 4.0;
-  let to_sun = to_map(cam.light_dir.xyz) * 28.0 / SIZE;
-  let drift = vec3<f32>(0.35, 0.2, 0.5) * age;
+  let to_sun = to_map(cam.light_dir.xyz) * 32.0 / SIZE;
+  let sun_dir = to_map(cam.light_dir.xyz);
+  let drift = vec3<f32>(0.28, 0.16, 0.42) * age;
+  let tint = in.tint_cut_r.xyz;
+  let cut_r = in.tint_cut_r.w;
+  let cut_local = in.cut_pos.xyz - origin;
   var through = 1.0;
   var color = vec3<f32>(0.0);
   for (var i = 0.0; i < steps && through > 0.01; i += 1.0) {
@@ -311,23 +332,34 @@ fn reach(at: vec3<f32>, slot: f32) -> f32 {
     var here = reach(at, slot);
     let plain = here;
     var relief = 0.0;
-    // Deep inside no detail is seen.
-    if (here > rim - 0.4) {
-      let large = lumps(p / 46.0 + drift * 0.6);
-      let detail = large * 0.55 + lumps(p / 19.0 + drift) * 0.3 + noise(p / 10.0 + drift * 1.6) * 0.15;
+    // Deep inside no detail is seen; carve billowing cauliflower puffs near the outer shell.
+    if (here > rim - 0.46) {
+      let large = lumps(p / 42.0 + drift * 0.45);
+      let mid = lumps(p / 21.0 + drift * 0.85);
+      let fine = noise(p / 10.5 + drift * 1.4);
+      let detail = large * 0.52 + mid * 0.34 + fine * 0.14;
       // Where there is no smoke at all the detail must not make any.
-      let room = clamp((1.0 - plain) * 10.0, 0.0, 1.0);
-      here += (0.75 - detail) * 0.45 * room;
-      // The side of a lump away from the sun is in its shade, and so are the creases.
-      let shaded = lumps((p + to_map(cam.light_dir.xyz) * 14.0) / 46.0 + drift * 0.6);
-      relief = ((large - shaded) * 0.7 + (detail - 0.6) * 0.75) * room;
+      let room = clamp((1.0 - plain) * 12.0, 0.0, 1.0);
+      here += (0.72 - detail) * 0.48 * room;
+      // Two-tap self-shadow toward the sun for crisp CS2-like volumetric lobes.
+      let shaded1 = lumps((p + sun_dir * 12.0) / 42.0 + drift * 0.45);
+      let shaded2 = lumps((p + sun_dir * 26.0) / 42.0 + drift * 0.45);
+      let shadow = (large - shaded1) * 0.65 + (large - shaded2) * 0.45;
+      relief = (shadow + (detail - 0.56) * 0.85) * room;
     }
-    let thick = (1.0 - smoothstep(rim - 0.13, rim + 0.02, here)) * in.density_age_slot.x;
+    var thick = (1.0 - smoothstep(rim - 0.09, rim + 0.015, here)) * in.density_age_slot.x;
+    if (cut_r > 0.0) {
+      let d_cut = distance(p, cut_local);
+      thick *= smoothstep(cut_r * 0.72, cut_r, d_cut);
+    }
     if (thick <= 0.0) { continue; }
-    let stopped = through * (1.0 - exp(-thick * length * 0.05));
-    // Lighter towards the sun, where there is less smoke in between.
-    let light = clamp((reach(at + to_sun, slot) - plain) * 1.8 + relief + 0.45, 0.0, 1.0);
-    color += stopped * mix(vec3<f32>(0.17, 0.18, 0.20), vec3<f32>(0.53, 0.525, 0.515), light);
+    let stopped = through * (1.0 - exp(-thick * length * 0.068));
+    // Lighter toward the sun with stronger crease AO for dense volumetric volume.
+    let height_ao = clamp(0.68 + 0.38 * at.z, 0.60, 1.08);
+    let light = clamp((reach(at + to_sun, slot) - plain) * 2.1 + relief + 0.46, 0.0, 1.0);
+    let shade_col = vec3<f32>(0.15, 0.16, 0.18) * tint;
+    let lit_col = vec3<f32>(0.68, 0.675, 0.66) * tint;
+    color += stopped * mix(shade_col, lit_col, light) * height_ao;
     through -= stopped;
   }
   let cover = 1.0 - through;
@@ -376,7 +408,7 @@ fn far(pixel: vec2<i32>) -> f32 {
     let there = seen_by(squares_near[i], size);
     let off = vec2<f32>(there - pixel);
     let apart = abs(far(there) - here) / here;
-    let weight = (exp(-0.4 * dot(off, off)) + 0.001) / (0.02 + apart);
+    let weight = (exp(-0.65 * dot(off, off)) + 0.001) / (0.012 + apart);
     sum += near[i] * weight;
     weights += weight;
   }
@@ -567,6 +599,11 @@ impl SmokeRenderer {
                 density: smoke.density.clamp(0.0, 1.0),
                 age: smoke.age,
                 slot: slot as f32,
+                _pad: 0.0,
+                tint: smoke.tint,
+                cut_radius: smoke.cut[3].max(0.0),
+                cut_center: [smoke.cut[0], smoke.cut[1], smoke.cut[2]],
+                _pad2: 0.0,
             });
             let half = SIDE as f32 * CELL / 2.0;
             self.shown.push(shape.origin.offset(half, half, half));
