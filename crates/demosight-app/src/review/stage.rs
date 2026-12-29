@@ -422,15 +422,10 @@ impl DemoSightApp {
             match view {
                 crate::sight::AimView::None => {}
                 crate::sight::AimView::Crosshair => {
-                    if self.hud_settings.crosshair_enabled
-                        && let Some(crosshair) = &own
-                    {
-                        crate::hud::paint_crosshair_at(
-                            painter,
-                            picture.place,
-                            picture.aim,
-                            &crosshair.spec,
-                        );
+                    if self.hud_settings.crosshair_enabled {
+                        let fallback = crate::sight::default_fallback_crosshair();
+                        let spec = own.as_ref().map_or(&fallback, |crosshair| &crosshair.spec);
+                        crate::hud::paint_crosshair_at(painter, picture.place, picture.aim, spec);
                     }
                 }
                 crate::sight::AimView::Sight(sight) => {

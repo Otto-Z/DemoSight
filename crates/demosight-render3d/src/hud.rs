@@ -145,7 +145,8 @@ impl Builder {
         if length <= 0 || thickness <= 0 {
             return;
         }
-        let open = gap.max(0);
+        // Negative gaps pull the inner edges inward across the centre pixel as CS2 allows.
+        let open = gap;
         let (before, after) = halves(thickness);
         let even = before == after;
         // With an odd thickness the bars keep their distance from the middle pixel.
@@ -341,8 +342,14 @@ pub fn crosshair_geometry(spec: &CrosshairSpec, viewport: [f32; 2]) -> Crosshair
     let Sizes {
         thickness,
         length,
-        gap,
+        gap: raw_gap,
     } = sizes_for(spec, h);
+    // Legacy CS:GO v1 codes encode gap relative to the classic +4 pixel base offset.
+    let gap = if spec.format == demosight_domain::CrosshairFormat::LegacyV1 {
+        raw_gap + 4
+    } else {
+        raw_gap
+    };
     let color = spec.color;
     let mut builder = Builder {
         cx,
@@ -358,7 +365,7 @@ pub fn crosshair_geometry(spec: &CrosshairSpec, viewport: [f32; 2]) -> Crosshair
         CrosshairStyle::DynamicCross => builder.cross(rest, length, thickness, spec.t_style, color),
         CrosshairStyle::DynamicCircle => builder.ring(rest, thickness, color),
         CrosshairStyle::DynamicCrossLegacy => {
-            builder.cross(gap, length, thickness, spec.t_style, color);
+            builder.cross(gap.max(0), length, thickness, spec.t_style, color);
         }
         CrosshairStyle::StaticCircle => builder.ring(gap.max(1), thickness, color),
         CrosshairStyle::StaticCross | CrosshairStyle::DynamicQuad => {
@@ -979,5 +986,39 @@ mod tests {
                 [fill[0] - 1.0, fill[1] - 1.0, fill[2] + 1.0, fill[3] + 1.0]
             );
         }
+    }
+
+    #[test]
+    fn negative_gap_pulls_arms_inward_symmetrically_and_legacy_v1_applies_offset() {
+        let mut neg = plain(CrosshairStyle::StaticCross);
+        neg.screen_height = 1080;
+        neg.outline_mode = OutlineMode::None;
+        neg.thickness = 2;
+        neg.length = 6;
+        neg.gap = -2;
+        let zero = {
+            let mut z = neg.clone();
+            z.gap = 0;
+            z
+        };
+        let g_neg = crosshair_geometry(&neg, [1920.0, 1080.0]);
+        let g_zero = crosshair_geometry(&zero, [1920.0, 1080.0]);
+        assert_ne!(g_neg.primitives, g_zero.primitives);
+        let neg_rects = rects(&g_neg, neg.color);
+        assert_eq!(neg_rects.len(), 4);
+        // Left arm inner edge shifts inward by 2px relative to gap=0.
+        let zero_rects = rects(&g_zero, zero.color);
+        assert_eq!(neg_rects[0][2] - zero_rects[0][2], 2.0);
+        assert_eq!(zero_rects[1][0] - neg_rects[1][0], 2.0);
+
+        let mut legacy = zero;
+        legacy.format = CrosshairFormat::LegacyV1;
+        legacy.gap = -1;
+        let g_legacy = crosshair_geometry(&legacy, [1920.0, 1080.0]);
+        let mut cs2_equiv = legacy.clone();
+        cs2_equiv.format = CrosshairFormat::Cs2V1;
+        cs2_equiv.gap = 3;
+        let g_equiv = crosshair_geometry(&cs2_equiv, [1920.0, 1080.0]);
+        assert_eq!(g_legacy.primitives, g_equiv.primitives);
     }
 }

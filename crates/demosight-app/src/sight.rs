@@ -65,6 +65,31 @@ pub fn aim_view(scoped: bool, weapon: Option<&str>, crosshair: Option<&Crosshair
     }
 }
 
+/// Clean CS2-style green static crosshair used when a player has no valid share code.
+pub fn default_fallback_crosshair() -> CrosshairSpec {
+    CrosshairSpec {
+        format: demosight_domain::CrosshairFormat::Cs2V1,
+        style: demosight_domain::CrosshairStyle::StaticCross,
+        follow_recoil: false,
+        center_dot: false,
+        t_style: false,
+        outline_mode: demosight_domain::OutlineMode::Full,
+        color: [0, 255, 80, 255],
+        outline_color: [0, 0, 0, 255],
+        gap: 2,
+        length: 5,
+        thickness: 2,
+        dynamic_spread_limit: 0,
+        split_distance: 0,
+        inner_split_alpha: 1.0,
+        outer_split_alpha: 1.0,
+        split_size_ratio: 0.0,
+        screen_height: 1080,
+        scope_dot_scale: 1.0,
+        scope_dot_use_crosshair_color: false,
+    }
+}
+
 fn rgba(color: [u8; 4]) -> Color32 {
     Color32::from_rgba_unmultiplied(color[0], color[1], color[2], color[3])
 }
