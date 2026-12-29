@@ -249,6 +249,11 @@ impl DemoSightApp {
             "显示最近 5 秒的击杀",
         );
         changed |= c.switch(&mut hud.bottom_enabled, "血量、护甲和武器", "");
+        let mut flash_level = hud.flash_opacity();
+        if c.amount(&mut flash_level, "闪光遮罩浓度") {
+            hud.flash_opacity_pct = (flash_level.clamp(0.0, 1.0) * 100.0).round() as u8;
+            changed = true;
+        }
         if changed {
             self.save_hud_settings();
         }

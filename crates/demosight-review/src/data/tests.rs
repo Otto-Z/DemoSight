@@ -608,6 +608,8 @@ fn blindness_fades() {
     let blind = |player: usize, seconds: f32| game.blind_at(player, f64::from(at(seconds)));
     assert_eq!(blind(5, 9.9), 0.0);
     assert_eq!(blind(5, 10.0), 1.0);
+    let detail = game.blind_state_at(5, f64::from(at(10.5))).unwrap();
+    assert!(detail.intensity > 0.0 && detail.remaining > 2.4 && detail.total == 3.0);
     let fading = blind(5, 12.5);
     assert!(fading > 0.0 && fading < 1.0, "{fading}");
     assert_eq!(blind(5, 13.0), 0.0);

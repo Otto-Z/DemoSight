@@ -144,6 +144,14 @@ impl DemoSightApp {
             .count();
         let mut words = Vec::new();
         if figure.alive {
+            if figure.is_defusing {
+                words.push("拆包中".to_string());
+            }
+            if let Some(blind) = f.game.blind_state_at(figure.player, f.tick)
+                && blind.remaining > 0.1
+            {
+                words.push(format!("白 {:.1}s", blind.remaining));
+            }
             if figure.has_bomb && figure.weapon != "C4" {
                 words.push("C4".to_string());
             }

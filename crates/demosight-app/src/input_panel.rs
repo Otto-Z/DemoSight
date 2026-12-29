@@ -38,21 +38,48 @@ pub fn speed_band_color(band: SpeedBand) -> Color32 {
     }
 }
 
-/// Draw the movable/resizable input panel and update its local UI controls.
+/// Draw the translucent CS2 POV key/mouse overlay (default compact mode) or the expandable
+/// detailed analysis panel.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_input_panel(
     ctx: &egui::Context,
     model: Option<InputPanelModel>,
     show: &mut bool,
+    expanded: &mut bool,
     opacity: &mut f32,
     scale: &mut f32,
     weapon_table: &WeaponSpeedTable,
     weapon_table_loaded: bool,
     weapon_table_diag: Option<&str>,
 ) -> Option<i32> {
+    let clamped_opacity = if opacity.is_finite() {
+        opacity.clamp(0.25, 1.0)
+    } else {
+        0.72
+    };
+    *opacity = clamped_opacity;
+    let clamped_scale = if scale.is_finite() {
+        scale.clamp(0.75, 1.5)
+    } else {
+        1.0
+    };
+    *scale = clamped_scale;
+
+    if !*expanded {
+        draw_compact_pov_overlay(
+            ctx,
+            model.as_ref(),
+            show,
+            expanded,
+            clamped_opacity,
+            clamped_scale,
+        );
+        return None;
+    }
+
     let mut open = *show;
     let mut requested_tick = None;
-    egui::Window::new("按键与速度面板")
+    egui::Window::new("按键与速度详情")
         .id(egui::Id::unique("b2_input_panel"))
         .open(&mut open)
         .movable(true)
@@ -60,20 +87,8 @@ pub fn draw_input_panel(
         .default_size([420.0, 560.0])
         .default_pos([20.0, 100.0])
         .show(ctx, |ui| {
-            let clamped_opacity = if opacity.is_finite() {
-                opacity.clamp(0.25, 1.0)
-            } else {
-                0.92
-            };
-            *opacity = clamped_opacity;
-            let clamped_scale = if scale.is_finite() {
-                scale.clamp(0.75, 1.5)
-            } else {
-                1.0
-            };
-            *scale = clamped_scale;
             ui.scope(|ui| {
-                ui.multiply_opacity(clamped_opacity);
+                ui.multiply_opacity(clamped_opacity.max(0.55));
                 let s = clamped_scale * (ui.available_width() / 360.0).clamp(0.8, 1.4);
                 ui.spacing_mut().item_spacing.y = 4.0 * s;
                 if let Some(model) = &model {
@@ -112,6 +127,9 @@ pub fn draw_input_panel(
                     ui.add(egui::Slider::new(opacity, 0.25..=1.0).show_value(false));
                     ui.label("内容缩放");
                     ui.add(egui::Slider::new(scale, 0.75..=1.5).show_value(false));
+                    if ui.button("收起").clicked() {
+                        *expanded = false;
+                    }
                     if ui.button("隐藏").clicked() {
                         *show = false;
                     }
@@ -122,6 +140,262 @@ pub fn draw_input_panel(
         *show = false;
     }
     requested_tick
+}
+
+fn draw_compact_pov_overlay(
+    ctx: &egui::Context,
+    model: Option<&InputPanelModel>,
+    show: &mut bool,
+    expanded: &mut bool,
+    opacity: f32,
+    scale: f32,
+) {
+    let default_y = (ctx.content_rect().bottom() - 405.0).max(90.0);
+    egui::Area::new(egui::Id::unique("pov_input_overlay"))
+        .order(egui::Order::Foreground)
+        .default_pos(Pos2::new(22.0, default_y))
+        .movable(true)
+        .show(ctx, |ui| {
+            let s = scale.clamp(0.75, 1.4);
+            let bg_alpha = (opacity * 175.0).clamp(36.0, 210.0) as u8;
+            let border_alpha = (opacity * 70.0).clamp(18.0, 100.0) as u8;
+            let frame = egui::Frame::new()
+                .fill(Color32::from_rgba_unmultiplied(12, 14, 18, bg_alpha))
+                .stroke(Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, border_alpha),
+                ))
+                .corner_radius(10.0 * s)
+                .inner_margin(egui::Margin::same((10.0 * s).round() as i8));
+            frame.show(ui, |ui| {
+                ui.set_min_width(248.0 * s);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(10.0 * s, 0.0);
+                    // Left: compact FPS keyboard cluster (R/W/E, Shift/A/S/D, Ctrl/Space).
+                    let key_gap = 4.0 * s;
+                    let key_w = 30.0 * s;
+                    let key_h = 26.0 * s;
+                    let (kb_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(4.0 * key_w + 4.0 * key_gap, 3.0 * key_h + 2.0 * key_gap),
+                        egui::Sense::hover(),
+                    );
+                    let pressed = |kind: ButtonKind| model.is_some_and(|m| m.buttons.pressed(kind));
+                    let painter = ui.painter().clone();
+                    let paint_key = |rect: Rect, label: &str, active: bool, font_size: f32| {
+                        let fill = if active {
+                            Color32::from_rgba_unmultiplied(
+                                235,
+                                242,
+                                255,
+                                (opacity * 235.0).clamp(120.0, 245.0) as u8,
+                            )
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (opacity * 28.0).clamp(12.0, 48.0) as u8,
+                            )
+                        };
+                        let stroke_c = if active {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 220)
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                255,
+                                255,
+                                255,
+                                (opacity * 62.0).clamp(20.0, 90.0) as u8,
+                            )
+                        };
+                        let text_c = if active {
+                            Color32::from_rgb(16, 18, 24)
+                        } else {
+                            Color32::from_rgba_unmultiplied(
+                                235,
+                                238,
+                                244,
+                                (opacity * 220.0).clamp(110.0, 235.0) as u8,
+                            )
+                        };
+                        painter.rect(
+                            rect,
+                            5.0 * s,
+                            fill,
+                            Stroke::new(1.0, stroke_c),
+                            egui::StrokeKind::Inside,
+                        );
+                        painter.text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            label,
+                            egui::FontId::proportional(font_size * s),
+                            text_c,
+                        );
+                    };
+                    let row_y = |r: usize| kb_rect.top() + r as f32 * (key_h + key_gap);
+                    let col_x = |c: usize| kb_rect.left() + c as f32 * (key_w + key_gap);
+                    // Top row: R, W, E
+                    paint_key(
+                        Rect::from_min_size(Pos2::new(col_x(1), row_y(0)), Vec2::new(key_w, key_h)),
+                        "W",
+                        pressed(ButtonKind::Forward),
+                        12.0,
+                    );
+                    paint_key(
+                        Rect::from_min_size(
+                            Pos2::new(col_x(0) + 4.0 * s, row_y(0) + 2.0 * s),
+                            Vec2::new(key_w - 4.0 * s, key_h - 4.0 * s),
+                        ),
+                        "R",
+                        pressed(ButtonKind::Reload),
+                        10.5,
+                    );
+                    paint_key(
+                        Rect::from_min_size(
+                            Pos2::new(col_x(2), row_y(0) + 2.0 * s),
+                            Vec2::new(key_w - 4.0 * s, key_h - 4.0 * s),
+                        ),
+                        "E",
+                        pressed(ButtonKind::Use),
+                        10.5,
+                    );
+                    // Middle row: Shift, A, S, D
+                    let shift_w = key_w + 10.0 * s;
+                    let a_x = kb_rect.left() + shift_w + key_gap;
+                    paint_key(
+                        Rect::from_min_size(
+                            Pos2::new(kb_rect.left(), row_y(1)),
+                            Vec2::new(shift_w, key_h),
+                        ),
+                        "Shift",
+                        pressed(ButtonKind::Walk),
+                        9.5,
+                    );
+                    paint_key(
+                        Rect::from_min_size(Pos2::new(a_x, row_y(1)), Vec2::new(key_w, key_h)),
+                        "A",
+                        pressed(ButtonKind::MoveLeft),
+                        12.0,
+                    );
+                    paint_key(
+                        Rect::from_min_size(
+                            Pos2::new(a_x + key_w + key_gap, row_y(1)),
+                            Vec2::new(key_w, key_h),
+                        ),
+                        "S",
+                        pressed(ButtonKind::Back),
+                        12.0,
+                    );
+                    paint_key(
+                        Rect::from_min_size(
+                            Pos2::new(a_x + 2.0 * (key_w + key_gap), row_y(1)),
+                            Vec2::new(key_w, key_h),
+                        ),
+                        "D",
+                        pressed(ButtonKind::MoveRight),
+                        12.0,
+                    );
+                    // Bottom row: Ctrl + Space (jump)
+                    paint_key(
+                        Rect::from_min_size(
+                            Pos2::new(kb_rect.left(), row_y(2)),
+                            Vec2::new(shift_w, key_h),
+                        ),
+                        "Ctrl",
+                        pressed(ButtonKind::Duck),
+                        10.0,
+                    );
+                    let space_w = 3.0 * key_w + 2.0 * key_gap;
+                    paint_key(
+                        Rect::from_min_size(Pos2::new(a_x, row_y(2)), Vec2::new(space_w, key_h)),
+                        "跳",
+                        pressed(ButtonKind::Jump),
+                        11.0,
+                    );
+
+                    // Right: translucent mouse glyph (LMB / scroll jump / RMB).
+                    let mouse_w = 62.0 * s;
+                    let mouse_h = 3.0 * key_h + 2.0 * key_gap;
+                    let (m_rect, m_resp) =
+                        ui.allocate_exact_size(Vec2::new(mouse_w, mouse_h), egui::Sense::hover());
+                    let body_stroke = Color32::from_rgba_unmultiplied(
+                        255,
+                        255,
+                        255,
+                        (opacity * 75.0).clamp(24.0, 110.0) as u8,
+                    );
+                    painter.rect(
+                        m_rect,
+                        18.0 * s,
+                        Color32::from_rgba_unmultiplied(
+                            255,
+                            255,
+                            255,
+                            (opacity * 16.0).clamp(8.0, 32.0) as u8,
+                        ),
+                        Stroke::new(1.0, body_stroke),
+                        egui::StrokeKind::Inside,
+                    );
+                    let top_h = mouse_h * 0.48;
+                    let mid_x = m_rect.center().x;
+                    let wheel_w = 10.0 * s;
+                    let lmb = Rect::from_min_max(
+                        m_rect.min + Vec2::new(2.0 * s, 2.0 * s),
+                        Pos2::new(mid_x - 1.5 * s, m_rect.top() + top_h),
+                    );
+                    let rmb = Rect::from_min_max(
+                        Pos2::new(mid_x + 1.5 * s, m_rect.top() + 2.0 * s),
+                        Pos2::new(m_rect.right() - 2.0 * s, m_rect.top() + top_h),
+                    );
+                    let wheel = Rect::from_center_size(
+                        Pos2::new(mid_x, m_rect.top() + top_h * 0.52),
+                        Vec2::new(wheel_w, top_h * 0.62),
+                    );
+                    paint_key(lmb, "左", pressed(ButtonKind::Fire), 10.5);
+                    paint_key(rmb, "右", pressed(ButtonKind::Attack2), 10.5);
+                    paint_key(wheel, "跳", pressed(ButtonKind::Jump), 9.0);
+                    m_resp.on_hover_text(
+                        "鼠标左右键与滚轮跳（由 TickStore.buttons 的 IN_JUMP 驱动）",
+                    );
+                });
+                ui.add_space(4.0 * s);
+                ui.horizontal(|ui| {
+                    if let Some(m) = model {
+                        let speed = m.speed.horizontal_speed;
+                        let speed_text = if speed.is_finite() {
+                            format!("{speed:.0} u/s")
+                        } else {
+                            "未知".to_string()
+                        };
+                        ui.colored_label(
+                            speed_band_color(m.speed.band),
+                            egui::RichText::new(speed_text).strong().size(11.5 * s),
+                        );
+                        if m.buttons_all_zero {
+                            ui.label(
+                                egui::RichText::new("无按键")
+                                    .size(10.0 * s)
+                                    .color(Color32::from_rgb(255, 190, 80)),
+                            );
+                        }
+                    } else {
+                        ui.label(egui::RichText::new("待载入").size(11.0 * s));
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("隐藏按键浮层").clicked() {
+                            *show = false;
+                        }
+                        if ui
+                            .small_button("详情")
+                            .on_hover_text("展开急停速度、鼠标轨迹与开火时间轴")
+                            .clicked()
+                        {
+                            *expanded = true;
+                        }
+                    });
+                });
+            });
+        });
 }
 
 fn draw_header(ui: &mut egui::Ui, model: &InputPanelModel, s: f32) {

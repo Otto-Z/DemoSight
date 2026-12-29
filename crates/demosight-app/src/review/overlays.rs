@@ -264,8 +264,13 @@ fn draw_message(c: &Canvas<'_>, words: &str) {
     let window = c.backdrop.window;
     let galley = Line::new(words, text(13.5, theme::TEXT)).galley(c.painter());
     let size = galley.size() + vec2(36.0, 20.0);
+    // Position above the bottom dock so short toasts never collide with the top-center
+    // defuse / flash status stack.
     let rect = Rect::from_min_size(
-        pos2(window.center().x - size.x / 2.0, window.top() + 84.0),
+        pos2(
+            window.center().x - size.x / 2.0,
+            (window.bottom() - 210.0 - size.y).max(window.top() + 84.0),
+        ),
         size,
     );
     c.sheet(rect, (size.y / 2.0).min(20.0));

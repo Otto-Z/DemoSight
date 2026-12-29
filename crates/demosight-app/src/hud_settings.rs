@@ -9,6 +9,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_flash_opacity_pct() -> u8 {
+    45
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HudSettings {
@@ -32,6 +36,9 @@ pub struct HudSettings {
     pub crosshair_enabled: bool,
     #[serde(default = "default_true")]
     pub sniper_move_blur: bool,
+    /// Spectator flashbang white-out opacity percentage (0..=100). Defaults to 45%.
+    #[serde(default = "default_flash_opacity_pct")]
+    pub flash_opacity_pct: u8,
 }
 
 impl Default for HudSettings {
@@ -56,11 +63,17 @@ impl Default for HudSettings {
             minimap_enabled: true,
             crosshair_enabled: true,
             sniper_move_blur: true,
+            flash_opacity_pct: default_flash_opacity_pct(),
         }
     }
 }
 
 impl HudSettings {
+    /// Spectator flashbang white-out multiplier in `0.0..=1.0`.
+    pub fn flash_opacity(&self) -> f32 {
+        f32::from(self.flash_opacity_pct.min(100)) / 100.0
+    }
+
     pub fn revision(&self) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for byte in serde_json::to_vec(self).unwrap_or_default() {
@@ -260,6 +273,8 @@ mod tests {
         assert!(diag.is_none());
         assert!(!loaded.crosshair_enabled);
         assert!(loaded.sniper_move_blur);
+        assert_eq!(loaded.flash_opacity_pct, 45);
+        assert!((loaded.flash_opacity() - 0.45).abs() < 1e-6);
         let _ = std::fs::remove_file(path);
     }
 }

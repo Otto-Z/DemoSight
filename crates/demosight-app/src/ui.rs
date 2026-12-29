@@ -134,6 +134,7 @@ impl DemoSightApp {
             ctx,
             model,
             &mut self.show_input_panel,
+            &mut self.input_panel_expanded,
             &mut self.input_panel_opacity,
             &mut self.input_panel_scale,
             &self.weapon_speed_table,

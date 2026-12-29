@@ -41,7 +41,7 @@ pub const ECO_BELOW: u32 = 5_000;
 pub const HALF_BELOW: u32 = 10_000;
 pub const FORCE_BELOW: u32 = 20_000;
 /// How long a planted bomb takes.
-const BOMB_SECONDS: f32 = 41.0;
+pub const BOMB_SECONDS: f32 = 41.0;
 /// How long a round lasts where the demo does not say.
 const ROUND_SECONDS: f32 = 115.0;
 
@@ -470,6 +470,17 @@ pub fn key_label(key: usize) -> usize {
 
 fn ticks(seconds: f32, tick_rate: f32) -> i32 {
     (seconds * tick_rate).round() as i32
+}
+
+/// Active flashbang state for a player at one tick.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlindState {
+    /// White-screen strength from 0.0 to 1.0 before user opacity scaling.
+    pub intensity: f32,
+    /// Remaining blind duration in seconds.
+    pub remaining: f32,
+    /// Total duration of the strongest active flash in seconds.
+    pub total: f32,
 }
 
 impl ReviewMatch {
@@ -985,14 +996,26 @@ impl ReviewMatch {
 
     /// How blind `player` is at `tick`: 1 is a white screen.
     pub fn blind_at(&self, player: usize, tick: f64) -> f32 {
+        self.blind_state_at(player, tick)
+            .map_or(0.0, |state| state.intensity)
+    }
+
+    /// Detailed active flashbang state (`intensity`, `remaining` seconds, `total` seconds).
+    pub fn blind_state_at(&self, player: usize, tick: f64) -> Option<BlindState> {
         self.blinds
             .iter()
             .filter(|blind| blind.player == player && f64::from(blind.tick) <= tick)
-            .map(|blind| {
+            .filter_map(|blind| {
                 let since = (tick - f64::from(blind.tick)) as f32 / self.tick_rate;
-                ((blind.seconds - since) / blind.seconds.min(1.6)).clamp(0.0, 1.0)
+                let remaining = (blind.seconds - since).max(0.0);
+                let intensity = ((blind.seconds - since) / blind.seconds.min(1.6)).clamp(0.0, 1.0);
+                (intensity > 0.0 || remaining > 0.0).then_some(BlindState {
+                    intensity,
+                    remaining,
+                    total: blind.seconds,
+                })
             })
-            .fold(0.0, f32::max)
+            .max_by(|a, b| a.intensity.total_cmp(&b.intensity))
     }
 
     fn rounds_in(&self, only: Option<usize>) -> impl Iterator<Item = (usize, &ReviewRound)> {

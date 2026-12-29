@@ -331,9 +331,10 @@ impl DemoSightApp {
                 .and_then(|id| f.game.player_of(id)),
         };
         let through_their_eyes = self.camera_mode == CameraMode::FirstPerson;
+        let opacity = self.hud_settings.flash_opacity();
         player
             .filter(|player| through_their_eyes && f.figure(*player).is_some_and(|f| f.alive))
-            .map_or(0.0, |player| f.game.blind_at(player, f.tick))
+            .map_or(0.0, |player| f.game.blind_at(player, f.tick) * opacity)
     }
 
     fn blur_behind(
