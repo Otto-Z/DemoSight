@@ -55,6 +55,7 @@ DemoSight 是一个独立于 CS2 的 Rust 程序，用 2D 和 3D 观看并复盘
 | S1：修复 `ClipPlan::new` 极端 `end_tick` 溢出隐患并补单测 | `S1-CLIP-PLAN-SAFETY.md` |
 | S2：大狙移动模糊真实录像（`demo21`）离屏对比取证 | `S2-SNIPER-BLUR-VISUAL.md` |
 | S3：总结页新增一键「复制战绩」纯文本摘要 | `S3-SUMMARY-COPY.md` |
+| S4：全代码只读巡检与 14 处 P0/P1 修复（脚步声 OOB、A-B 循环、HiDPI、热键重置、GPU 断连、UTF-16 注册表、同 tick 伤害、visibility、MSAA 火焰 NaN、音频 NaN、缓存 OOM/溢出、skinned 槽位别名） | `S4-AUDIT-BUGFIXES.md` |
 | M9：全工作区、38 开关矩阵、终验截图、打包与总报告 | `MARATHON-SUMMARY.md` |
 
 已知不足：
@@ -143,3 +144,8 @@ powershell -ExecutionPolicy Bypass -File scripts\package.ps1
 3. 真实窗口鼠标交互清单验收（Nuke 手动切层、缩放拖动地图、改键按 Esc、复制笔记/战绩粘贴、F11 全屏、系统保存文件夹对话框、真实听感）。
 4. 若有需要，进一步评估高差坠落墙边的倒地推离上限。
 5. 公开发布前的 Windows 代码签名评估。
+6. 巡检发现的 4 项安全性能优化候选（按需排期）：
+   - `demosight-assets/src/animation.rs`：缓存 `(NmSkeleton, ModelSkeleton)` 骨骼索引映射（`skin_palette` / `skin_by_name`），减少每帧字符串比较。
+   - `demosight-render3d/src/frame_render.rs`：`render_view` 内复用单次 `CameraPose` / `view_proj`，避免 Follow 模式下重复 BVH 射线查询与 `Camera` 克隆。
+   - `demosight-analysis/src/metrics/engagement.rs`：`compute_engagements` 预计算 `round_by_tick` 与列索引，消除内层线性扫描与 `display_key` 堆分配。
+   - `demosight-clip/src/yuv.rs`：`from_rgba` 合并为单遍双行融合扫描，降低导出时内存读带宽。

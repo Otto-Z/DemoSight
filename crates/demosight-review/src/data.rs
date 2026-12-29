@@ -1185,9 +1185,11 @@ impl Hurt {
     }
 }
 
-/// Work out the health each hit took. `hurts` are in order.
+/// Work out the health each hit took. `hurts` are in tick order; same-tick hits are ordered
+/// by remaining health descending so causal damage decay is preserved.
 fn count_health_lost(hurts: &mut [Hurt], rounds: &[&RoundInfo]) {
     const FULL_HEALTH: u32 = 100;
+    hurts.sort_by_key(|h| (h.tick, std::cmp::Reverse(h.left)));
     let mut health: BTreeMap<usize, u32> = BTreeMap::new();
     let mut round = 0;
     for hurt in hurts {
@@ -1201,7 +1203,7 @@ fn count_health_lost(hurts: &mut [Hurt], rounds: &[&RoundInfo]) {
         let before = health.get(&hurt.victim).copied().unwrap_or(FULL_HEALTH);
         let left = hurt.left.unwrap_or(before.saturating_sub(hurt.hit));
         hurt.health = if left <= before {
-            before - left
+            (before - left).min(hurt.hit)
         } else {
             hurt.hit
         };

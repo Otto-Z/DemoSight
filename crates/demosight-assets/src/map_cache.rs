@@ -300,6 +300,9 @@ impl<'a> Reader<'a> {
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
     }
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.at)
+    }
     fn count(&mut self, elem_bytes: usize) -> Result<usize> {
         let n = self.u64()?;
         let n = usize::try_from(n).map_err(|_| AssetError::Cache("cache count overflow".into()))?;
@@ -308,6 +311,11 @@ impl<'a> Reader<'a> {
             .ok_or_else(|| AssetError::Cache("cache byte count overflow".into()))?;
         if bytes > MAX_DECOMPRESSED_BYTES {
             return Err(AssetError::Cache("cache array exceeds limit".into()));
+        }
+        if bytes > self.remaining() {
+            return Err(AssetError::Cache(
+                "cache array exceeds remaining bytes".into(),
+            ));
         }
         Ok(n)
     }
@@ -607,7 +615,8 @@ pub fn decode_map_cache(bytes: &[u8], expected_key: &str) -> Result<MapSceneSumm
     };
     let static_meshes = meshes(meta.mesh_count)?;
     let backdrop = meshes(meta.backdrop_count)?;
-    let mut material_textures = Vec::with_capacity(meta.material_texture_count);
+    let mut material_textures =
+        Vec::with_capacity(meta.material_texture_count.min(reader.remaining() / 24));
     for _ in 0..meta.material_texture_count {
         let name_bytes = reader.bytes()?;
         let name: String = serde_json::from_slice(&name_bytes)
@@ -673,14 +682,20 @@ pub fn decode_map_cache(bytes: &[u8], expected_key: &str) -> Result<MapSceneSumm
     let lightmap = match meta.lightmap {
         Some((width, height, uv_scale)) => {
             let bytes = reader.bytes()?;
-            let expected = (u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4))) * 16;
+            let expected = (u64::from(width.div_ceil(4)))
+                .checked_mul(u64::from(height.div_ceil(4)))
+                .and_then(|n| n.checked_mul(16))
+                .ok_or_else(|| AssetError::Cache("lightmap size overflow".into()))?;
             if bytes.len() as u64 != expected {
                 return Err(AssetError::Cache("lightmap byte length mismatch".into()));
             }
             let directional = match meta.lightmap_directional {
                 Some((w, h, format)) => {
                     let bytes = reader.bytes()?;
-                    if bytes.len() as u64 != format.expected_level_bytes(w, h) {
+                    let expected = format.checked_expected_level_bytes(w, h).ok_or_else(|| {
+                        AssetError::Cache("directional lightmap size overflow".into())
+                    })?;
+                    if bytes.len() as u64 != expected {
                         return Err(AssetError::Cache(
                             "directional lightmap byte length mismatch".into(),
                         ));
@@ -697,7 +712,10 @@ pub fn decode_map_cache(bytes: &[u8], expected_key: &str) -> Result<MapSceneSumm
             let direct_shadows = match meta.lightmap_direct_shadows {
                 Some((w, h, format)) => {
                     let bytes = reader.bytes()?;
-                    if bytes.len() as u64 != format.expected_level_bytes(w, h) {
+                    let expected = format.checked_expected_level_bytes(w, h).ok_or_else(|| {
+                        AssetError::Cache("direct light shadows size overflow".into())
+                    })?;
+                    if bytes.len() as u64 != expected {
                         return Err(AssetError::Cache(
                             "direct light shadows byte length mismatch".into(),
                         ));
@@ -727,7 +745,11 @@ pub fn decode_map_cache(bytes: &[u8], expected_key: &str) -> Result<MapSceneSumm
         Some(lp) => {
             let (w, h, d, fmt) = lp.irrad_dims;
             let bytes = reader.bytes()?;
-            if bytes.len() as u64 != fmt.expected_level_bytes(w, h) * u64::from(d) {
+            let expected = fmt
+                .checked_expected_level_bytes(w, h)
+                .and_then(|level| level.checked_mul(u64::from(d)))
+                .ok_or_else(|| AssetError::Cache("light probe atlas size overflow".into()))?;
+            if bytes.len() as u64 != expected {
                 return Err(AssetError::Cache(
                     "light probe atlas byte length mismatch".into(),
                 ));
@@ -735,7 +757,13 @@ pub fn decode_map_cache(bytes: &[u8], expected_key: &str) -> Result<MapSceneSumm
             let direct_shadows = match lp.dlshd_dims {
                 Some((dw, dh, dd, dfmt)) => {
                     let bytes = reader.bytes()?;
-                    if bytes.len() as u64 != dfmt.expected_level_bytes(dw, dh) * u64::from(dd) {
+                    let expected = dfmt
+                        .checked_expected_level_bytes(dw, dh)
+                        .and_then(|level| level.checked_mul(u64::from(dd)))
+                        .ok_or_else(|| {
+                            AssetError::Cache("light probe shadow atlas size overflow".into())
+                        })?;
+                    if bytes.len() as u64 != expected {
                         return Err(AssetError::Cache(
                             "light probe shadow atlas byte length mismatch".into(),
                         ));
@@ -963,7 +991,7 @@ fn read_collision(reader: &mut Reader<'_>) -> Result<Option<crate::collision::Co
     let vertices = reader.vec3_array()?;
     let tri_count = usize::try_from(reader.u64()?)
         .map_err(|_| AssetError::Cache("collision triangle count overflow".into()))?;
-    if tri_count > MAX_DECOMPRESSED_BYTES / 12 {
+    if tri_count > MAX_DECOMPRESSED_BYTES / 12 || tri_count > reader.remaining() / 12 {
         return Err(AssetError::Cache(
             "collision triangle count exceeds limit".into(),
         ));
@@ -975,7 +1003,7 @@ fn read_collision(reader: &mut Reader<'_>) -> Result<Option<crate::collision::Co
     let triangle_attributes = reader.u32_array()?;
     let attr_count = usize::try_from(reader.u64()?)
         .map_err(|_| AssetError::Cache("collision attribute count overflow".into()))?;
-    if attr_count > MAX_DECOMPRESSED_BYTES / 16 {
+    if attr_count > MAX_DECOMPRESSED_BYTES / 16 || attr_count > reader.remaining() / 16 {
         return Err(AssetError::Cache(
             "collision attribute count exceeds limit".into(),
         ));
@@ -987,7 +1015,7 @@ fn read_collision(reader: &mut Reader<'_>) -> Result<Option<crate::collision::Co
             .map_err(|e| AssetError::Cache(format!("collision group utf8: {e}")))?;
         let layer_count = usize::try_from(reader.u64()?)
             .map_err(|_| AssetError::Cache("collision layer count overflow".into()))?;
-        if layer_count > MAX_DECOMPRESSED_BYTES / 8 {
+        if layer_count > MAX_DECOMPRESSED_BYTES / 8 || layer_count > reader.remaining() / 8 {
             return Err(AssetError::Cache(
                 "collision layer count exceeds limit".into(),
             ));
@@ -1388,5 +1416,17 @@ mod tests {
         let mut bad_payload = valid;
         bad_payload[payload_start] ^= 0xff;
         assert!(decode_map_cache(&bad_payload, &expected).is_err());
+    }
+
+    #[test]
+    fn checked_level_bytes_and_reader_count_reject_overflow_and_overread() {
+        let fmt = crate::resource::LightmapFormat::Bc7;
+        assert_eq!(fmt.checked_expected_level_bytes(u32::MAX, u32::MAX), None);
+        assert_eq!(fmt.expected_level_bytes(u32::MAX, u32::MAX), u64::MAX);
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(100u64).to_le_bytes());
+        let mut reader = Reader::new(&buf);
+        assert!(reader.count(4).is_err());
     }
 }

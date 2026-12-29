@@ -777,6 +777,13 @@ fn request(
     start_seconds: f64,
 ) -> Option<PlayRequest> {
     let gain = stereo_gain(cue, listener, listener_player);
+    if !cue.base_gain.is_finite()
+        || !gain.left.is_finite()
+        || !gain.right.is_finite()
+        || !gain.attenuation.is_finite()
+    {
+        return None;
+    }
     let base = cue.base_gain.clamp(0.0, 4.0);
     if cue.position.is_some() && gain.attenuation * base < INAUDIBLE_GAIN {
         return None;
@@ -1452,5 +1459,36 @@ mod tests {
         state.start_pending();
         assert_eq!(state.voices.len(), 1, "the next stretch replaces the last");
         assert_eq!(state.voices[0].actor, speaker);
+    }
+
+    #[test]
+    fn non_finite_cue_gain_or_position_is_rejected_without_poisoning_mix() {
+        let listener = ListenerPose {
+            position: WorldPoint::ZERO,
+            view: demosight_domain::ViewAngles::new(0.0, 0.0),
+        };
+        let clip = Arc::new(Clip::new(vec![0.5; 256], 48_000));
+        let nan_gain_cue = AudioCue {
+            tick: 1,
+            group: SoundGroup::Gunshots,
+            priority: CuePriority::Normal,
+            actor: None,
+            position: Some(WorldPoint::new(100.0, 0.0, 0.0)),
+            clip: clip.clone(),
+            base_gain: f32::NAN,
+            variant: 0,
+        };
+        let nan_pos_cue = AudioCue {
+            tick: 1,
+            group: SoundGroup::Gunshots,
+            priority: CuePriority::Normal,
+            actor: None,
+            position: Some(WorldPoint::new(f32::NAN, 0.0, 0.0)),
+            clip,
+            base_gain: 1.0,
+            variant: 0,
+        };
+        assert!(request(&nan_gain_cue, &listener, None, 0.0).is_none());
+        assert!(request(&nan_pos_cue, &listener, None, 0.0).is_none());
     }
 }

@@ -1514,3 +1514,18 @@ fn nonexistent_demo_path_with_cache_options_returns_io_error() {
         Err(err) => assert!(matches!(err, DemoError::Io { .. }), "got {err:?}"),
     }
 }
+
+#[test]
+fn events_in_range_with_inverted_bounds_returns_empty() {
+    let events = vec![DemoEvent {
+        tick: Tick(150),
+        kind: EventKind::Shot,
+        raw_name: "weapon_fire".into(),
+        ..Default::default()
+    }];
+    assert!(events_slice_in_range(&events, Tick(200), Tick(100)).is_empty());
+    assert_eq!(
+        events_slice_in_range(&events, Tick(100), Tick(200)).len(),
+        1
+    );
+}

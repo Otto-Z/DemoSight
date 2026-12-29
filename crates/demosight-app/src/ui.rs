@@ -34,16 +34,11 @@ impl DemoSightApp {
             unfocused_fps: self.settings.unfocused_fps,
         };
         let performance = self.update_foreground_policy(focused, minimized);
-        let mut ab_manual_pause = false;
         if !performance.pause_work && policy.should_advance_clock() {
-            if self.ab_loop.state().waiting_until.is_some() {
-                // During the optional pre-loop one-second stop the clock must stay paused;
-                // `update_ab_loop` will resume it once the deadline passes.
-                ab_manual_pause = true;
-            } else {
+            if self.ab_loop.state().waiting_until.is_none() {
                 self.clock.advance_realtime();
             }
-            self.update_ab_loop(ab_manual_pause);
+            self.update_ab_loop(false);
         }
         self.record_frame_performance(policy, dt);
         self.upload_map_to_gpu();

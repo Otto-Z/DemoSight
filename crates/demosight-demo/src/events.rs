@@ -366,9 +366,21 @@ pub fn event_kind_order(kind: EventKind) -> &'static str {
 pub fn stable_sort(events: &mut [DemoEvent]) {
     events.sort_by(|a, b| {
         let key_id = |p: Option<&PlayerId>| p.map(|id| (id.steam_id, id.slot));
+        let damage_health_post = |e: &DemoEvent| -> Option<std::cmp::Reverse<u32>> {
+            if e.kind != EventKind::Damage {
+                return None;
+            }
+            let val = e.extra.get("health_post")?;
+            let hp = val
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| val.as_str().and_then(|s| s.parse::<u32>().ok()))?;
+            Some(std::cmp::Reverse(hp))
+        };
         let ka = (
             a.tick.get(),
             event_kind_order(a.kind),
+            damage_health_post(a),
             key_id(a.actor.as_ref()),
             key_id(a.target.as_ref()),
             a.raw_name.as_str(),
@@ -377,6 +389,7 @@ pub fn stable_sort(events: &mut [DemoEvent]) {
         let kb = (
             b.tick.get(),
             event_kind_order(b.kind),
+            damage_health_post(b),
             key_id(b.actor.as_ref()),
             key_id(b.target.as_ref()),
             b.raw_name.as_str(),
@@ -995,5 +1008,24 @@ mod tests {
         assert_eq!((at.x, at.y, at.z), (1.5, -2.0, 64.25));
         event.name = "door_moving".into();
         assert!(raw_event_to_domain(&event).position.is_none());
+    }
+
+    #[test]
+    fn stable_sort_orders_same_tick_damage_by_health_post_descending() {
+        let make_dmg = |steam_id: u64, dmg: u32, health_post: u32| DemoEvent {
+            tick: Tick(500),
+            kind: EventKind::Damage,
+            raw_name: "player_hurt".into(),
+            actor: Some(PlayerId::canonical(Some(steam_id), None)),
+            target: Some(PlayerId::canonical(Some(999), None)),
+            weapon: Some("ak47".into()),
+            description: format!("造成 {dmg} 伤害"),
+            extra: serde_json::json!({ "health_post": health_post }),
+            ..Default::default()
+        };
+        let mut events = vec![make_dmg(100, 30, 0), make_dmg(200, 80, 20)];
+        stable_sort(&mut events);
+        assert_eq!(events[0].actor.as_ref().unwrap().steam_id, Some(200));
+        assert_eq!(events[1].actor.as_ref().unwrap().steam_id, Some(100));
     }
 }
