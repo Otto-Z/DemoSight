@@ -68,6 +68,7 @@ pub struct GameSound {
     pub volume: f32,
     pub mix_group: String,
     pub curve: Option<DistanceCurve>,
+    pub speed_curve: Option<DistanceCurve>,
     pub block_seconds: f32,
     pub children: Vec<u32>,
 }
@@ -196,6 +197,7 @@ impl SoundBank {
                     volume: def.volume,
                     mix_group: def.mix_group.clone(),
                     curve: def.curve.clone(),
+                    speed_curve: def.speed_curve.clone(),
                     block_seconds: def.block_seconds,
                     children: def.children.clone(),
                 },
