@@ -847,14 +847,18 @@ impl DemoDocument {
     }
 
     pub fn events_in_range(&self, start: Tick, end: Tick) -> impl Iterator<Item = &DemoEvent> {
-        let lo = self.events.partition_point(|e| e.tick < start);
-        let hi = self.events.partition_point(|e| e.tick <= end);
-        self.events[lo..hi].iter()
+        events_slice_in_range(&self.events, start, end).iter()
     }
 
     pub fn round_at(&self, tick: Tick) -> Option<&RoundInfo> {
         round_at_tick(&self.rounds, tick)
     }
+}
+
+pub(crate) fn events_slice_in_range(events: &[DemoEvent], start: Tick, end: Tick) -> &[DemoEvent] {
+    let lo = events.partition_point(|e| e.tick < start);
+    let hi = events.partition_point(|e| e.tick <= end);
+    &events[lo..hi.max(lo)]
 }
 
 fn build_event_counts(events: &events::BuiltEvents) -> BTreeMap<String, usize> {

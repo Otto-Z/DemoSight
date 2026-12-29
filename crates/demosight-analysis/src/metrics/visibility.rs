@@ -223,7 +223,7 @@ pub fn evaluate_pair_tick(
         || matches!(chest_block, LineBlock::Wall { .. });
     let smoke_blocked =
         !visible && !wall_blocked && (line_smoke(head_block) || line_smoke(chest_block));
-    let unknown = !visible && !smoke_blocked;
+    let unknown = !visible && !smoke_blocked && !wall_blocked;
     TickPairGeometry {
         visible,
         head: head_block,
@@ -600,6 +600,7 @@ pub fn compute_visibility(
     };
     let mut scratch = VisibilityScratch::default();
     let mut fallback_reported = false;
+    let mut unknown_reported = false;
     for tick_index in 0..tick_count {
         if observer.cancelled() {
             return Err("CANCELLED".into());
@@ -659,8 +660,8 @@ pub fn compute_visibility(
                 }
                 if geometry.unknown {
                     set_bit(&mut timeline.unknown_bits, words_per_tick, tick_index, pair);
-                    if !fallback_reported {
-                        fallback_reported = true;
+                    if !unknown_reported {
+                        unknown_reported = true;
                         diagnostics.push(AnalysisDiagnostic::warning(
                             "VISIBILITY_UNKNOWN_PAIR",
                             Some(tick),

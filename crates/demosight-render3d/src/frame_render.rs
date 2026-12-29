@@ -128,6 +128,10 @@ impl Render3d {
     /// Fallback/static actor path: writes only per-actor transforms into the persistent
     /// palette buffer. No vertex/index buffer is created during playback.
     pub fn upload_actors(&mut self, actors: &[ActorVisual]) {
+        self.skinned_draws.clear();
+        self.outline_slots.clear();
+        self.dynamic_shadow_hashes[0] = 0;
+        self.dynamic_shadow_spots[0].clear();
         self.static_actor_draws.clear();
         self.dynamic_shadow_spots[1].clear();
         let mut shadow_hash = 0xcbf2_9ce4_8422_2325u64;

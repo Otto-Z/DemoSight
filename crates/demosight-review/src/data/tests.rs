@@ -297,6 +297,19 @@ fn damage_is_health_lost_not_what_the_hit_was_worth() {
 }
 
 #[test]
+fn same_tick_crossfire_preserves_causal_hp_decay() {
+    let rounds = [round_info(1, 1_000)];
+    let rounds: Vec<&RoundInfo> = rounds.iter().collect();
+    // Finisher (left=0, hit=30) arrives before earlier hit (left=20, hit=80).
+    let mut hurts = vec![hurt(3_000, 5, 30, Some(0)), hurt(3_000, 5, 80, Some(20))];
+    count_health_lost(&mut hurts, &rounds);
+    let total: u32 = hurts.iter().map(|h| h.health).sum();
+    assert_eq!(total, 100);
+    assert_eq!(hurts[0].health, 80);
+    assert_eq!(hurts[1].health, 20);
+}
+
+#[test]
 fn taking_part_counts_kills_assists_survival_and_traded_deaths() {
     let mut helped = kill(16.0, 0, 6);
     helped.assister = Some(2);

@@ -1082,10 +1082,13 @@ impl PictureReader {
         let result = loop {
             match picture.ready.recv_timeout(Duration::ZERO) {
                 Ok(result) => break result,
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     device
                         .poll(wgpu::PollType::wait_indefinitely())
                         .map_err(|error| failed(error.to_string()))?;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(failed("GPU 映射回调断开".into()));
                 }
             }
         };

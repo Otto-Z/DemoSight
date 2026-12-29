@@ -321,16 +321,16 @@ fn noise(p: vec2<f32>) -> f32 {
   // Softly where it meets something, and before the eye of someone who stands in it.
   let clear = clamp(room / 11.0, 0.0, 1.0) * smoothstep(8.0, 40.0, far);
   if (clear <= 0.0) { discard; }
-  let y = in.at.y;
+  let y = clamp(in.at.y, 0.0, 1.0);
   // The whole of it streams upwards, the finer the faster.
   let coarse = noise(vec2<f32>(in.at.x * 1.4 + own * 5.1, y * 2.0 - time * 2.6 + own));
   let fine = noise(vec2<f32>(in.at.x * 3.7 - own * 2.3, y * 4.5 - time * 4.6));
   let x = in.at.x + (coarse - 0.5) * 1.3 * y;
-  let width = 0.72 * pow(1.0 - y, 0.75) * (0.55 + 0.45 * smoothstep(0.0, 0.25, y));
+  let width = 0.72 * pow(max(1.0 - y, 0.0), 0.75) * (0.55 + 0.45 * smoothstep(0.0, 0.25, y));
   let inside = width - abs(x) + (fine - 0.5) * 0.42 + (coarse - 0.5) * 0.25;
   let edges = smoothstep(0.0, 0.10, y) * (1.0 - smoothstep(0.75, 1.0, y)) * (1.0 - smoothstep(0.8, 1.0, abs(in.at.x)));
   let body = smoothstep(0.0, 0.4, inside) * edges * min(strength * 2.0, 1.0) * clear;
-  if (body < 0.004) { discard; }
+  if (!(body >= 0.004)) { discard; }
   let heat = clamp(body * (1.25 - y * 0.95), 0.0, 1.0);
   let red = mix(vec3<f32>(0.32, 0.02, 0.0), vec3<f32>(0.95, 0.22, 0.02), smoothstep(0.0, 0.5, heat));
   let color = mix(red, vec3<f32>(1.0, 0.72, 0.24), smoothstep(0.45, 1.0, heat));

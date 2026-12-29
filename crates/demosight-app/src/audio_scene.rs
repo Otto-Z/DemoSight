@@ -303,9 +303,8 @@ fn build_footsteps(
                 prev_alive = true;
                 continue;
             }
-            let speed = (column.vel[row][0] * column.vel[row][0]
-                + column.vel[row][1] * column.vel[row][1])
-                .sqrt();
+            let vel = store.velocity_at(&column.id, tick).unwrap_or([0.0; 3]);
+            let speed = vel[0].hypot(vel[1]);
             let flags_value = column.flags[row];
             let silent = flags_value & (1 << 1) != 0
                 || flags_value & (1 << 0) != 0

@@ -108,6 +108,9 @@ impl DemoSightApp {
         let default_map = demosight_platform::hotkeys::GlobalHotkeyMap::default();
         self.b1_settings.global_hotkeys = default_map.clone();
         let enabled = self.b1_settings.global_hotkeys_enabled;
+        // Unregister existing bindings before creating the replacement service so identical
+        // default hotkeys do not collide with the old HWND during RHS evaluation.
+        self.global_hotkeys.set_enabled(false);
         self.global_hotkeys =
             demosight_platform::hotkeys::GlobalHotkeyService::new(default_map, enabled);
         self.b1_hotkey_diag = self
@@ -357,14 +360,9 @@ impl DemoSightApp {
         let ctx = self.egui_ctx.clone();
         let Some(ctx) = ctx else { return };
         if let Some(placement) = commands.placement {
-            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
-                placement.x as f32,
-                placement.y as f32,
-            )));
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                placement.width as f32,
-                placement.height as f32,
-            )));
+            let (pos, size) = physical_placement_to_points(placement, ctx.pixels_per_point());
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
         if let Some(decorations) = commands.decorations {
             ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(decorations));
@@ -482,5 +480,51 @@ impl DemoSightApp {
         }
         self.foreground_decision = decision;
         decision
+    }
+}
+
+pub(crate) fn physical_placement_to_points(
+    placement: demosight_platform::window::WindowPlacement,
+    pixels_per_point: f32,
+) -> (egui::Pos2, egui::Vec2) {
+    let ppp = if pixels_per_point.is_finite() && pixels_per_point > 0.01 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    (
+        egui::pos2(placement.x as f32 / ppp, placement.y as f32 / ppp),
+        egui::vec2(placement.width as f32 / ppp, placement.height as f32 / ppp),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn physical_placement_scales_by_dpi_and_guards_non_finite() {
+        let placement = demosight_platform::window::WindowPlacement::new(100, 200, 1920, 1080);
+        let (pos1, size1) = physical_placement_to_points(placement, 1.0);
+        assert_eq!((pos1.x, pos1.y), (100.0, 200.0));
+        assert_eq!((size1.x, size1.y), (1920.0, 1080.0));
+
+        let (pos15, size15) = physical_placement_to_points(placement, 1.5);
+        assert!((pos15.x - 100.0 / 1.5).abs() < 1e-4);
+        assert!((pos15.y - 200.0 / 1.5).abs() < 1e-4);
+        assert!((size15.x - 1280.0).abs() < 1e-4);
+        assert!((size15.y - 720.0).abs() < 1e-4);
+
+        let (pos2, size2) = physical_placement_to_points(placement, 2.0);
+        assert_eq!((pos2.x, pos2.y), (50.0, 100.0));
+        assert_eq!((size2.x, size2.y), (960.0, 540.0));
+
+        let (pos_nan, size_nan) = physical_placement_to_points(placement, f32::NAN);
+        assert_eq!((pos_nan.x, pos_nan.y), (100.0, 200.0));
+        assert_eq!((size_nan.x, size_nan.y), (1920.0, 1080.0));
+
+        let (pos_zero, size_zero) = physical_placement_to_points(placement, 0.0);
+        assert_eq!((pos_zero.x, pos_zero.y), (100.0, 200.0));
+        assert_eq!((size_zero.x, size_zero.y), (1920.0, 1080.0));
     }
 }

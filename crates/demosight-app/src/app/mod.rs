@@ -375,13 +375,14 @@ pub struct HudModelCache {
 impl DemoSightApp {
     /// A player without a window, for exporting clips.
     pub fn for_export(cc: &eframe::CreationContext<'_>) -> Self {
-        Self {
-            is_export: true,
-            ..Self::new(cc)
-        }
+        Self::new_inner(cc, true)
     }
 
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        Self::new_inner(cc, false)
+    }
+
+    fn new_inner(cc: &eframe::CreationContext<'_>, is_export: bool) -> Self {
         #[cfg(test)]
         demosight_platform::use_app_data_dir(
             std::env::temp_dir().join(format!("demosight-app-tests-{}", std::process::id())),
@@ -430,7 +431,7 @@ impl DemoSightApp {
         );
         let global_hotkeys = demosight_platform::hotkeys::GlobalHotkeyService::new(
             b1_settings.global_hotkeys.clone(),
-            b1_settings.global_hotkeys_enabled,
+            !is_export && b1_settings.global_hotkeys_enabled,
         );
         let loaded_a2_settings = crate::settings::load_a2_settings_document();
         let a2_settings = loaded_a2_settings.settings.clone();
@@ -637,9 +638,11 @@ impl DemoSightApp {
             hud_scoreboard_tab_down: false,
             capture: crate::capture::capture_dir_from_env().map(crate::capture::CaptureRun::new),
             review: crate::review::state::ReviewUi::default(),
-            is_export: false,
+            is_export,
         };
-        app.refresh_candidates();
+        if !is_export {
+            app.refresh_candidates();
+        }
         app
     }
 

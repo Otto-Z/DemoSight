@@ -20,6 +20,13 @@ pub struct StereoGain {
 /// Equal-power pan and smooth distance rolloff in Hammer units.
 pub fn spatialize(listener: &ListenerPose, source: WorldPoint, max_distance: f32) -> StereoGain {
     let distance = source.distance(listener.position);
+    if !distance.is_finite() {
+        return StereoGain {
+            left: 0.0,
+            right: 0.0,
+            attenuation: 0.0,
+        };
+    }
     let max_distance = if max_distance.is_finite() && max_distance > 0.0 {
         max_distance
     } else {
@@ -40,11 +47,15 @@ pub fn spatialize_curve(
     source: WorldPoint,
     curve: &[[f32; 2]],
 ) -> StereoGain {
-    pan(
-        listener,
-        source,
-        curve_gain(curve, source.distance(listener.position)),
-    )
+    let distance = source.distance(listener.position);
+    if !distance.is_finite() {
+        return StereoGain {
+            left: 0.0,
+            right: 0.0,
+            attenuation: 0.0,
+        };
+    }
+    pan(listener, source, curve_gain(curve, distance))
 }
 
 fn curve_gain(curve: &[[f32; 2]], distance: f32) -> f32 {
@@ -162,5 +173,19 @@ mod tests {
         let g = spatialize_self(&l, WorldPoint::new(2.0, -3.0, 4.0), 4096.0);
         assert!((g.left - g.right).abs() < 1e-5);
         assert!(g.left > 0.6);
+    }
+
+    #[test]
+    fn non_finite_distance_returns_zero_gain() {
+        let l = listener(0.0);
+        let nan_src = WorldPoint::new(f32::NAN, 0.0, 0.0);
+        let g1 = spatialize(&l, nan_src, 4096.0);
+        let g2 = spatialize_curve(&l, nan_src, &[[0.0, 1.0], [100.0, 0.0]]);
+        assert_eq!(g1.attenuation, 0.0);
+        assert_eq!(g1.left, 0.0);
+        assert_eq!(g1.right, 0.0);
+        assert_eq!(g2.attenuation, 0.0);
+        assert_eq!(g2.left, 0.0);
+        assert_eq!(g2.right, 0.0);
     }
 }

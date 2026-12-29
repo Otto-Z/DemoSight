@@ -302,27 +302,66 @@ fn parse_steam_path(raw: Option<&str>) -> Result<PathBuf, SteamLocateError> {
 
 #[cfg(target_os = "windows")]
 fn read_registry_steam_path() -> Result<String, String> {
-    use std::os::windows::process::CommandExt;
-    /// The player has no console: without this one shows for a moment.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    // reg.exe query is read-only; it does not open any CS2 process or write the registry.
-    for view in ["/reg:64", "/reg:32"] {
-        let output = std::process::Command::new("reg.exe")
-            .args([
-                "query",
-                STEAM_REGISTRY_KEY,
-                "/v",
-                STEAM_REGISTRY_VALUE,
-                view,
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("无法启动 reg.exe：{e}"))?;
-        if output.status.success() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(path) = parse_reg_query_steam_path(&stdout) {
-                return Ok(path);
-            }
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY_CURRENT_USER, RRF_RT_REG_SZ, RRF_SUBKEY_WOW6432KEY, RRF_SUBKEY_WOW6464KEY,
+        RegGetValueW,
+    };
+
+    fn to_wide_nul(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    let subkey = to_wide_nul(r"Software\Valve\Steam");
+    let value = to_wide_nul(STEAM_REGISTRY_VALUE);
+    // Read-only Win32 registry query: returns UTF-16 directly so non-ASCII paths are preserved.
+    for view in [RRF_SUBKEY_WOW6464KEY, RRF_SUBKEY_WOW6432KEY] {
+        let flags = RRF_RT_REG_SZ | view;
+        let mut byte_len: u32 = 0;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || byte_len == 0 {
+            continue;
+        }
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf = vec![0u16; u16_len];
+        let mut actual_bytes = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                value.as_ptr(),
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr().cast(),
+                &mut actual_bytes,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            continue;
+        }
+        let used = (actual_bytes as usize / 2).min(buf.len());
+        let trimmed = match buf[..used].iter().position(|&c| c == 0) {
+            Some(pos) => &buf[..pos],
+            None => &buf[..used],
+        };
+        let path = OsString::from_wide(trimmed)
+            .to_string_lossy()
+            .trim()
+            .to_string();
+        if !path.is_empty() {
+            return Ok(path);
         }
     }
     Err(format!(

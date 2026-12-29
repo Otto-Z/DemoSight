@@ -250,8 +250,16 @@ impl LightmapFormat {
         }
     }
 
+    pub fn checked_expected_level_bytes(self, width: u32, height: u32) -> Option<u64> {
+        u64::from(width.div_ceil(4))
+            .checked_mul(u64::from(height.div_ceil(4)))?
+            .checked_mul(self.block_bytes())
+    }
+
     pub fn expected_level_bytes(self, width: u32, height: u32) -> u64 {
-        u64::from(width.div_ceil(4)) * u64::from(height.div_ceil(4)) * self.block_bytes()
+        u64::from(width.div_ceil(4))
+            .saturating_mul(u64::from(height.div_ceil(4)))
+            .saturating_mul(self.block_bytes())
     }
 }
 

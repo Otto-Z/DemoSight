@@ -262,6 +262,12 @@ pub fn decode_clip(root: &Value, source_path: &str) -> Result<NmClip, String> {
         });
     }
     let frames = frame_count as usize;
+    let any_animated = settings
+        .iter()
+        .any(|s| !(s.rotation_static && s.translation_static && s.scale_static));
+    if any_animated && offsets.len() < frames {
+        return Err("vnmclip: fewer offsets than frames".into());
+    }
     let mut tracks: Vec<NmTrack> = settings
         .iter()
         .map(|s| NmTrack {
@@ -271,13 +277,7 @@ pub fn decode_clip(root: &Value, source_path: &str) -> Result<NmClip, String> {
             scales: (!s.scale_static).then(|| Vec::with_capacity(frames)),
         })
         .collect();
-    let any_animated = settings
-        .iter()
-        .any(|s| !(s.rotation_static && s.translation_static && s.scale_static));
     if any_animated {
-        if offsets.len() < frames {
-            return Err("vnmclip: fewer offsets than frames".into());
-        }
         for &frame_start in offsets.iter().take(frames) {
             let mut word = frame_start;
             for tr in &mut tracks {

@@ -185,6 +185,7 @@ impl AbLoopController {
         manual_pause: bool,
         now: Instant,
     ) -> AbLoopAction {
+        let _ = playing;
         if !self.state.enabled || !current_tick.is_finite() {
             return AbLoopAction::None;
         }
@@ -196,7 +197,7 @@ impl AbLoopController {
                 self.state.waiting_until = None;
                 return AbLoopAction::Resume;
             }
-            if manual_pause || !playing {
+            if manual_pause {
                 // A manual pause while waiting must cancel auto-resume. The caller pauses the
                 // clock immediately, so the wait is abandoned rather than fighting the user.
                 self.state.waiting_until = None;
@@ -327,6 +328,29 @@ mod tests {
         assert_eq!(c.state().a_tick, None);
         assert_eq!(c.state().b_tick, None);
         assert!(!c.state().enabled);
+        assert_eq!(c.state().waiting_until, None);
+    }
+
+    #[test]
+    fn pause_before_loop_resumes_when_clock_is_paused_without_manual_pause() {
+        let mut c = controller();
+        c.set_a(100);
+        c.set_b(200);
+        c.set_pause_one_second(true);
+        assert!(c.toggle_enabled());
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(1);
+        assert_eq!(
+            c.tick(200.0, true, false, now),
+            AbLoopAction::PauseUntil(deadline)
+        );
+        // Caller pauses the clock during the wait, so `playing` is false while `manual_pause` is false.
+        assert_eq!(
+            c.tick(100.0, false, false, now + Duration::from_millis(500)),
+            AbLoopAction::None
+        );
+        assert_eq!(c.state().waiting_until, Some(deadline));
+        assert_eq!(c.tick(100.0, false, false, deadline), AbLoopAction::Resume);
         assert_eq!(c.state().waiting_until, None);
     }
 }
