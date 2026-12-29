@@ -434,8 +434,30 @@ impl DemoSightApp {
             let mut flames = Vec::new();
             if !self.low_effects_active {
                 if settings.show_smoke_soft {
-                    smokes = self.smoke_clouds.at(
+                    let min_he = (tick.get() - (tick_rate * 2.5) as i32).max(0);
+                    let he_events: Vec<(i32, demosight_domain::WorldPoint)> = demo
+                        .doc
+                        .events_in_range(Tick(min_he), tick)
+                        .filter(|e| e.raw_name == "hegrenade_detonate")
+                        .filter_map(|e| Some((e.tick.get(), e.position?)))
+                        .collect();
+                    let team_of_thrower = |name: &str| {
+                        demo.doc
+                            .players()
+                            .iter()
+                            .find(|p| p.name == name)
+                            .and_then(|info| {
+                                players
+                                    .iter()
+                                    .find(|s| s.id == info.id)
+                                    .map(|s| s.team)
+                                    .or(Some(info.last_team))
+                            })
+                    };
+                    smokes = self.smoke_clouds.at_with_context(
                         demo.doc.smokes(),
+                        &he_events,
+                        &team_of_thrower,
                         fractional_tick,
                         tick_rate,
                         self.map.as_ref().and_then(|map| map.collision_bvh.as_ref()),

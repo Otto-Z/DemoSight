@@ -556,6 +556,8 @@ fn gpu_flames_smoke_and_backdrop_survive_a_resize_and_an_msaa_change() {
         grown: 1.0,
         density: 1.0,
         age: 2.0,
+        tint: [1.0, 1.0, 1.0],
+        cut: [0.0; 4],
     }];
     let mut backdrop = Backdrop::new(&device, &queue);
     let mut backdrop_groups = 0usize;

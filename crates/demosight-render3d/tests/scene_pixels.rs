@@ -1005,6 +1005,8 @@ fn smoke_hides_what_is_behind_it_and_not_what_is_before_it() {
         grown: 1.0,
         density: 1.0,
         age: 3.0,
+        tint: [1.0, 1.0, 1.0],
+        cut: [0.0; 4],
     };
     let is_red = |[r, g, _, _]: [u8; 4]| r > 100 && g < 60;
     for msaa in [false, true] {
