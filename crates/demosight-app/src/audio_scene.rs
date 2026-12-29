@@ -100,6 +100,7 @@ fn push_game_sound(cues: &mut Vec<AudioCue>, bank: &SoundBank, cue: &GameCue) ->
             continue;
         }
         let pcm = &sound.clips[demosight_assets::sound::variant_index(seed, sound.clips.len())];
+        let base_gain = physics_scaled_gain(sound);
         cues.push(AudioCue {
             tick: cue.tick,
             group: cue.group,
@@ -107,12 +108,50 @@ fn push_game_sound(cues: &mut Vec<AudioCue>, bank: &SoundBank, cue: &GameCue) ->
             actor: cue.actor.clone(),
             position: cue.position,
             clip: Arc::new(clip_of(pcm).with_falloff(sound.curve.clone())),
-            base_gain: sound.volume,
+            base_gain,
             variant: seed,
         });
         added = true;
     }
     added
+}
+
+/// Reference drop impact speed (Hammer units/s) when a demo sound event does not carry the
+/// exact physics impact speed parameter. CS2 weapon drops hit around 80-160 u/s (curve gain ~0.25-0.42)
+/// instead of the full 400 u/s curve maximum.
+const DEFAULT_PHYSICS_IMPACT_SPEED: f32 = 100.0;
+
+fn sample_curve(curve: &[[f32; 2]], x: f32) -> f32 {
+    if curve.is_empty() || !x.is_finite() {
+        return 1.0;
+    }
+    if x <= curve[0][0] {
+        return curve[0][1];
+    }
+    for pair in curve.windows(2) {
+        let [x0, y0] = pair[0];
+        let [x1, y1] = pair[1];
+        if x <= x1 {
+            let span = x1 - x0;
+            if span <= 1e-6 {
+                return y1;
+            }
+            let t = ((x - x0) / span).clamp(0.0, 1.0);
+            return y0 + (y1 - y0) * t;
+        }
+    }
+    curve.last().map_or(1.0, |p| p[1])
+}
+
+fn physics_scaled_gain(sound: &demosight_assets::sound::GameSound) -> f32 {
+    let mut gain = sound.volume;
+    if let Some(curve) = sound.speed_curve.as_deref() {
+        gain *= sample_curve(curve, DEFAULT_PHYSICS_IMPACT_SPEED).clamp(0.0, 1.0);
+    }
+    if sound.mix_group == "physics" {
+        gain = gain.min(0.9);
+    }
+    gain
 }
 
 struct CueSpec<'a> {
@@ -622,8 +661,13 @@ fn build_recorded(
         }
         // CS2 refuses to restart most sounds on the same entity within a fraction of a second.
         let key = (sound.entity, sound.event);
+        let min_block = if definition.mix_group == "physics" {
+            definition.block_seconds.max(0.20)
+        } else {
+            definition.block_seconds
+        };
         let blocked = last_started.get(&key).is_some_and(|last| {
-            sound.entity > 0 && ((sound.tick - last) as f32) < definition.block_seconds * tick_rate
+            sound.entity > 0 && ((sound.tick - last) as f32) < min_block * tick_rate
         });
         if blocked {
             continue;
@@ -944,5 +988,21 @@ mod tests {
         };
         assert_eq!(pose.position, camera.eye);
         assert!((pose.view.yaw - 45.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn physics_impact_gain_scales_by_speed_curve() {
+        let sound = demosight_assets::sound::GameSound {
+            name: "weapon.rifle.impact".into(),
+            clips: Vec::new(),
+            volume: 1.5,
+            mix_group: "physics".into(),
+            curve: None,
+            speed_curve: Some(Arc::from([[0.0, 0.114], [200.0, 0.305], [400.0, 1.0]])),
+            block_seconds: 0.2,
+            children: Vec::new(),
+        };
+        let gain = physics_scaled_gain(&sound);
+        assert!(gain > 0.25 && gain < 0.40, "expected ~0.314, got {gain}");
     }
 }

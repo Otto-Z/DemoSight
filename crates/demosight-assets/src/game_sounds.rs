@@ -65,6 +65,8 @@ pub struct SoundEventDef {
     pub pitch: f32,
     pub mix_group: String,
     pub curve: Option<DistanceCurve>,
+    /// Impact speed -> volume gain curve when `use_impact_speed_input_volume_mapping_curve` is true.
+    pub speed_curve: Option<DistanceCurve>,
     /// Seconds during which the same entity cannot start this sound again.
     pub block_seconds: f32,
     /// Sound events started together with this one, by hash.
@@ -201,8 +203,16 @@ fn definition(name: &str, value: &Value, raw: &BTreeMap<String, &Value>) -> Soun
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_ascii_lowercase(),
-        curve: on("use_distance_volume_mapping_curve")
-            .then(|| field("distance_volume_mapping_curve").and_then(curve_points))
+        // In Source 2 soundevents, `weapon.*.impact` and `defuser.Impact` omit
+        // `use_distance_volume_mapping_curve` while still defining the curve; treat omission as on
+        // unless explicitly set to `false`.
+        curve: (field("use_distance_volume_mapping_curve")
+            .and_then(Value::as_bool)
+            .unwrap_or(true))
+        .then(|| field("distance_volume_mapping_curve").and_then(curve_points))
+        .flatten(),
+        speed_curve: on("use_impact_speed_input_volume_mapping_curve")
+            .then(|| field("impact_speed_input_volume_mapping_curve").and_then(curve_points))
             .flatten(),
         block_seconds: number("block_duration", 0.0),
         children: if on("enable_child_events") {
@@ -431,6 +441,46 @@ mod tests {
         for cut in 0..data.len() {
             assert_eq!(packed_position(&data[..cut]), None);
         }
+    }
+
+    #[test]
+    fn physics_impact_keeps_distance_curve_when_toggle_is_omitted_and_parses_speed_curve() {
+        let table = SoundEventTable::from_kv3_text(
+            r#"<!-- kv3 encoding:text:version{e21c7f3c-8a33-41c5-9977-a76d3a32aa0d} format:generic:version{7412167c-06e9-4698-aff2-e63eb59037e7} -->
+{
+    "weapon.Rifle.Impact" =
+    {
+        type = "csgo_mega"
+        volume = 1.5
+        mixgroup = "Physics"
+        block_duration = 0.2
+        use_impact_speed_input_volume_mapping_curve = true
+        distance_volume_mapping_curve = [ [ 0.0, 1.0 ], [ 1200.0, 0.0 ] ]
+        impact_speed_input_volume_mapping_curve = [ [ 0.0, 0.114 ], [ 200.0, 0.3 ], [ 400.0, 1.0 ] ]
+        vsnd_files_track_01 = "sounds/physics/weapons/weapon_rifle_impact_02.vsnd"
+    }
+    "No.Curve" =
+    {
+        type = "csgo_mega"
+        use_distance_volume_mapping_curve = false
+        distance_volume_mapping_curve = [ [ 0.0, 1.0 ], [ 100.0, 0.0 ] ]
+        vsnd_files_track_01 = "sounds/a.vsnd"
+    }
+}
+"#,
+        )
+        .unwrap();
+        let rifle = table.get(sound_event_hash("weapon.rifle.impact")).unwrap();
+        assert_eq!(
+            rifle.curve.as_deref(),
+            Some(&[[0.0, 1.0], [1200.0, 0.0]][..])
+        );
+        assert_eq!(
+            rifle.speed_curve.as_deref(),
+            Some(&[[0.0, 0.114], [200.0, 0.3], [400.0, 1.0]][..])
+        );
+        let disabled = table.get(sound_event_hash("no.curve")).unwrap();
+        assert!(disabled.curve.is_none());
     }
 
     #[test]
