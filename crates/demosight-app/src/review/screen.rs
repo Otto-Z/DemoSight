@@ -239,6 +239,7 @@ impl DemoSightApp {
         };
         self.draw_stage(c, &f);
         if !self.review.panels {
+            self.draw_status_stack(c, &f);
             self.draw_show_button(c, window);
             return;
         }
@@ -247,6 +248,7 @@ impl DemoSightApp {
             Tab::Watch => {
                 self.draw_view_choices(c, &f);
                 self.draw_feed(c, &f);
+                self.draw_status_stack(c, &f);
                 self.draw_names(c, &f);
                 self.draw_replay_button(c, &f);
                 self.draw_watch_side(c, &f);
@@ -498,6 +500,12 @@ impl DemoSightApp {
             self.save_render_preferences();
         }
         at.x += width + 8.0;
+        let pov_keys = Choice::new("按键", self.show_input_panel);
+        let (pressed, width) = c.choices("pov_keys", at, &[pov_keys]);
+        if pressed.is_some() {
+            self.show_input_panel = !self.show_input_panel;
+        }
+        at.x += width + 8.0;
         if self.review.view == View::Map {
             self.draw_floor_choices(c, f, at);
         }
@@ -569,6 +577,107 @@ impl DemoSightApp {
         at.x += self.draw_floor_choices(c, f, at) + 6.0;
         if at.x + 150.0 < f.layout.area.right() {
             hint(c, pos2(at.x, at.y + 17.0), "点地图上的落点看结果");
+        }
+    }
+
+    /// Unified top-center status stack (defuse progress -> first-person flash countdown)
+    /// so spectator indicators never overlap each other or the crosshair.
+    fn draw_status_stack(&self, c: &Canvas<'_>, f: &Frame<'_>) {
+        let mut top_y = f.layout.area.top() + 8.0;
+        let center_x = f.layout.area.center().x;
+
+        // 1. Active C4 defusal progress bar (5s with kit / 10s without kit + green/red verdict).
+        if let Some(defuse) = self.active_defuse_state(f.game, f.round, f.figures, f.tick) {
+            let width = 324.0;
+            let height = 50.0;
+            let rect =
+                Rect::from_min_size(pos2(center_x - width / 2.0, top_y), vec2(width, height));
+            c.glass(rect, 12.0);
+            let painter = c.painter();
+            let accent = if defuse.can_finish {
+                Color32::from_rgb(76, 214, 152)
+            } else {
+                Color32::from_rgb(240, 88, 82)
+            };
+            let kit = if defuse.has_kit {
+                "钳子 5s"
+            } else {
+                "无钳 10s"
+            };
+            let name = f.name(defuse.player);
+            let left_words = format!("拆包中 · {name}（{kit}）");
+            let right_words = format!(
+                "剩 {:.1}s · {}",
+                defuse.remaining_seconds,
+                if defuse.can_finish {
+                    "来得及"
+                } else {
+                    "时间不够"
+                }
+            );
+            put(
+                painter,
+                pos2(rect.left() + 14.0, rect.top() + 17.0),
+                Align2::LEFT_CENTER,
+                Line::new(&left_words, text(12.5, theme::TEXT).medium()).within(width - 135.0),
+            );
+            put(
+                painter,
+                pos2(rect.right() - 14.0, rect.top() + 17.0),
+                Align2::RIGHT_CENTER,
+                Line::new(&right_words, text(12.5, accent).medium()),
+            );
+            let track = Rect::from_min_max(
+                pos2(rect.left() + 14.0, rect.bottom() - 15.0),
+                pos2(rect.right() - 14.0, rect.bottom() - 9.0),
+            );
+            painter.rect_filled(track, radius(3.0), white(0.14));
+            let fill = Rect::from_min_size(
+                track.min,
+                vec2((track.width() * defuse.progress).max(2.0), track.height()),
+            );
+            painter.rect_filled(fill, radius(3.0), accent);
+            top_y = rect.bottom() + 6.0;
+        }
+
+        // 2. First-person flashbang remaining duration pill.
+        if self.camera_mode == CameraMode::FirstPerson
+            && f.figure(f.selected).is_some_and(|fig| fig.alive)
+            && let Some(blind) = f.game.blind_state_at(f.selected, f.tick)
+            && blind.remaining > 0.05
+        {
+            let width = 236.0;
+            let height = 38.0;
+            let rect =
+                Rect::from_min_size(pos2(center_x - width / 2.0, top_y), vec2(width, height));
+            c.glass(rect, 11.0);
+            let painter = c.painter();
+            let pct = self.hud_settings.flash_opacity_pct;
+            let label = format!(
+                "被闪 · 剩 {:.1}s / {:.1}s（{}%）",
+                blind.remaining, blind.total, pct
+            );
+            put(
+                painter,
+                pos2(rect.center().x, rect.top() + 13.5),
+                Align2::CENTER_CENTER,
+                Line::new(&label, text(12.0, theme::TEXT).medium()),
+            );
+            let track = Rect::from_min_max(
+                pos2(rect.left() + 14.0, rect.bottom() - 11.0),
+                pos2(rect.right() - 14.0, rect.bottom() - 6.0),
+            );
+            painter.rect_filled(track, radius(2.5), white(0.14));
+            let part = if blind.total > 0.0 {
+                (blind.remaining / blind.total).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let fill = Rect::from_min_size(
+                track.min,
+                vec2((track.width() * part).max(2.0), track.height()),
+            );
+            painter.rect_filled(fill, radius(2.5), Color32::from_rgb(245, 244, 238));
         }
     }
 

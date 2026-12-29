@@ -277,6 +277,7 @@ pub struct DemoSightApp {
     /// Which pictures show the place where a dead player fell.
     pub(super) watching_fallen: [bool; demosight_render3d::FIVE_VIEW_COUNT],
     pub show_input_panel: bool,
+    pub input_panel_expanded: bool,
     pub input_panel_opacity: f32,
     pub input_panel_scale: f32,
     pub fire_effects: crate::fire_effects::FireEffectsModel,
@@ -583,7 +584,8 @@ impl DemoSightApp {
             follow_from_behind: true,
             watching_fallen: [false; demosight_render3d::FIVE_VIEW_COUNT],
             show_input_panel: false,
-            input_panel_opacity: 0.92,
+            input_panel_expanded: false,
+            input_panel_opacity: 0.72,
             input_panel_scale: 1.0,
             fire_effects: crate::fire_effects::FireEffectsModel::default(),
             smoke_clouds: Default::default(),

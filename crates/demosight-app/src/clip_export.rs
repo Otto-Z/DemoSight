@@ -872,7 +872,7 @@ impl OverlayFacts {
             scoped: watched.is_some_and(|snapshot| snapshot.is_scoped),
             player_speed_xy,
             sniper_move_blur: player.hud_settings.sniper_move_blur,
-            flash: player.flash_overlay_alpha,
+            flash: player.flash_overlay_alpha * player.hud_settings.flash_opacity(),
             speed: segment.speed,
             teams: player
                 .current_players
