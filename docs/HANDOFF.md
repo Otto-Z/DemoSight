@@ -56,6 +56,10 @@ DemoSight 是一个独立于 CS2 的 Rust 程序，用 2D 和 3D 观看并复盘
 | S2：大狙移动模糊真实录像（`demo21`）离屏对比取证 | `S2-SNIPER-BLUR-VISUAL.md` |
 | S3：总结页新增一键「复制战绩」纯文本摘要 | `S3-SUMMARY-COPY.md` |
 | S4：全代码只读巡检与 14 处 P0/P1 修复（脚步声 OOB、A-B 循环、HiDPI、热键重置、GPU 断连、UTF-16 注册表、同 tick 伤害、visibility、MSAA 火焰 NaN、音频 NaN、缓存 OOM/溢出、skinned 槽位别名） | `S4-AUDIT-BUGFIXES.md` |
+| S5：枪械掉落声音修复（恢复缺失的距离衰减曲线、按 `impact_speed` 曲线缩放音量、physics 防抖） | `S5-AUDIO-WEAPON-DROP.md` |
+| S6：准星精度与回退修复（`StaticCross`/`DynamicQuad` 负 gap、`LegacyV1` +4 偏置、早期 tick 与缺码默认十字回退） | `S6-CROSSHAIR-FIX.md` |
+| S7：CS2 体积烟雾弹重做（重力下沉、T/CT 微色调、HE 手雷炸烟开洞、三层云团自阴影与锐化边缘） | `S7-CS2-SMOKE.md` |
+| S8：半透明 POV 键鼠浮层（可展开原急停详情）、顶部 5s/10s 拆包进度条与红绿判断、闪光默认 45% 半白（可调）+ 倒计时、顶部状态堆叠防重叠 | `S8-POV-HUD-DEFUSE-FLASH.md` |
 | M9：全工作区、38 开关矩阵、终验截图、打包与总报告 | `MARATHON-SUMMARY.md` |
 
 已知不足：

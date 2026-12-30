@@ -28,4 +28,6 @@
 
 - `scripts\check.ps1 -Package demosight-review`：格式 2s、clippy `-D warnings` 1s、测试 2s，**26 通过 / 0 失败 / 1 忽略**。
 - `scripts\check.ps1 -Package demosight-app`：格式 2s、clippy `-D warnings` 5s、测试 26s，**308 通过 / 0 失败 / 0 忽略**（含 `the_fonts_hold_the_characters_the_screens_use` 与新增 `defuse_state_handles_kit_no_kit_fake_and_deadline`）。
-- 离屏截图与全量检查：将在合入 `main` 后执行。
+- 离屏截图验证：`scripts\shots.ps1 -Name s8-final-verify -Only 01,03,05,10,12 -Cache final-summary`（exit 0）。已人工核验 `01-first-person-t.png`、`fix-4-first.png`（新版体积烟层次更密、自阴影更立体、边缘干净）、`fix-1-first.png`（自动切人提示已移至底部 dock 上方无遮挡）、`05-picture-first-person-ct.png`（H 模式画面干净、绿色准心居中）。
+- 全量工作区检查（合入 `main` 后）：`scripts\check.ps1` 通过（格式 2s、`clippy --workspace --all-targets --locked -- -D warnings` 8s、测试 413s，**通过 861，失败 0，忽略 13**，真实 `%LOCALAPPDATA%` 未改动）。
+- 发布包重打：`scripts\package.ps1` 通过，产物 `dist\demosight-v0.1.0.zip`（13,479,860 字节，含 8 个文件：`demosight.exe` 31,665,664 字节、`使用说明.txt` 9,052 字节、`licenses/` 6 个文件），SHA256 `283cd757ad4beb0f85b0b2d9427574dc2fc771d1f6af3da8e1386260fd83c8fd`。
